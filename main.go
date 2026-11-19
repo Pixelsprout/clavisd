@@ -1,3 +1,83 @@
 package main
 
-func main() {}
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"clavisd/internal/cli"
+	"clavisd/internal/store"
+)
+
+const usage = `usage: clavisd <command> [flags]
+
+  init          create the database             [--backend passphrase]
+  import        store a secret, print its stub   --name NAME --hosts HOST[,HOST...]
+  list          show secret metadata
+  delete        remove a secret                  --name NAME
+  ca            print the CA certificate for the VM
+  serve         run the proxy                   [--listen ADDR]
+  audit-verify  check the audit log chain`
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "clavisd:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) (err error) {
+	if len(args) == 0 {
+		return fmt.Errorf("no command\n%s", usage)
+	}
+	flags := flag.NewFlagSet(args[0], flag.ExitOnError)
+	backend := flags.String("backend", "passphrase", "master key backend")
+	name := flags.String("name", "", "secret name")
+	hosts := flags.String("hosts", "", "comma-separated exact hosts the secret may be sent to")
+	listen := flags.String("listen", "127.0.0.1:8177", "proxy listen address")
+	if err := flags.Parse(args[1:]); err != nil {
+		return fmt.Errorf("parse flags: %w", err)
+	}
+	app, err := cli.Default()
+	if err != nil {
+		return fmt.Errorf("set up: %w", err)
+	}
+	ctx := context.Background()
+
+	// init creates the database. Every other command needs it open.
+	if args[0] == "init" {
+		if err := app.Init(ctx, *backend); err != nil {
+			return fmt.Errorf("init: %w", err)
+		}
+		return nil
+	}
+	app.Store, err = store.Open(app.DBPath)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer func() { err = errors.Join(err, app.Store.Close()) }()
+
+	switch args[0] {
+	case "import":
+		err = app.Import(ctx, *name, strings.Split(*hosts, ","))
+	case "list":
+		err = app.List(ctx)
+	case "delete":
+		err = app.Delete(ctx, *name)
+	case "ca":
+		err = app.CA(ctx)
+	case "serve":
+		err = app.Serve(ctx, *listen)
+	case "audit-verify":
+		err = app.AuditVerify(ctx)
+	default:
+		return fmt.Errorf("unknown command %q\n%s", args[0], usage)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", args[0], err)
+	}
+	return nil
+}
