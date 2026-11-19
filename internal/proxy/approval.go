@@ -20,11 +20,16 @@ func allowed(decision prompt.Decision) bool {
 
 // approve reuses a grant from this run of the daemon, or asks the user.
 func (p *Proxy) approve(req *http.Request, sec store.Secret) prompt.Decision {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
+	// Checked before the dialog lock, so an open dialog never delays a granted secret.
 	grant := sec.Name + " " + req.URL.Host
-	if p.grants[grant] {
+	if _, ok := p.grants.Load(grant); ok {
+		return sessionGrant
+	}
+
+	p.dialog.Lock()
+	defer p.dialog.Unlock()
+	// The dialog this request waited behind may have granted it.
+	if _, ok := p.grants.Load(grant); ok {
 		return sessionGrant
 	}
 	decision, err := p.Ask(req.Context(), prompt.Request{
@@ -35,10 +40,7 @@ func (p *Proxy) approve(req *http.Request, sec store.Secret) prompt.Decision {
 		return promptFailed
 	}
 	if decision == prompt.AllowSession {
-		if p.grants == nil {
-			p.grants = map[string]bool{}
-		}
-		p.grants[grant] = true
+		p.grants.Store(grant, true)
 	}
 	return decision
 }

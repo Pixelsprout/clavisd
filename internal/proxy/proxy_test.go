@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"clavisd/internal/crypto"
 	"clavisd/internal/prompt"
@@ -25,7 +26,7 @@ type upstream struct {
 	seen []string
 }
 
-func newUpstream(t *testing.T) *upstream {
+func newUpstream(t testing.TB) *upstream {
 	t.Helper()
 	u := &upstream{}
 	u.Server = httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -55,7 +56,7 @@ type fixture struct {
 	asked  int
 }
 
-func newFixture(t *testing.T, answer prompt.Decision) *fixture {
+func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 	t.Helper()
 	ctx := t.Context()
 	f := &fixture{bound: newUpstream(t)}
@@ -120,7 +121,8 @@ func (f *fixture) get(t *testing.T, target string, basic bool) int {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, http.NoBody)
 	if err != nil {
-		t.Fatal(err)
+		t.Error(err)
+		return 0
 	}
 	req.Header.Set("Authorization", "Bearer "+f.stub)
 	if basic {
@@ -131,7 +133,7 @@ func (f *fixture) get(t *testing.T, target string, basic bool) int {
 		return 0
 	}
 	if err := resp.Body.Close(); err != nil {
-		t.Fatal(err)
+		t.Error(err)
 	}
 	return resp.StatusCode
 }
@@ -184,6 +186,45 @@ func TestSessionGrantAsksOnce(t *testing.T) {
 	f.get(t, f.bound.URL, false)
 	if got := f.bound.received(); len(got) != 2 || f.asked != 1 {
 		t.Fatalf("upstream received %q after %d prompts", got, f.asked)
+	}
+}
+
+func TestOpenDialogDoesNotBlockGrantedSecret(t *testing.T) {
+	f := newFixture(t, prompt.AllowSession)
+	f.get(t, f.bound.URL, false) // grants the first secret until restart
+
+	host := f.bound.Listener.Addr().String()
+	stub, err := f.proxy.Store.AddSecret(t.Context(), f.proxy.DBEK, "other", []string{host}, []byte("other-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := *f
+	other.stub = stub
+
+	// The dialog for the second secret stays open until the test answers it.
+	opened, answer := make(chan struct{}), make(chan struct{})
+	f.proxy.Ask = func(context.Context, prompt.Request) (prompt.Decision, error) {
+		close(opened)
+		<-answer
+		return prompt.Deny, nil
+	}
+	denied := make(chan int, 1)
+	go func() { denied <- other.get(t, f.bound.URL, false) }()
+	<-opened
+
+	granted := make(chan int, 1)
+	go func() { granted <- f.get(t, f.bound.URL, false) }()
+	select {
+	case status := <-granted:
+		if status != http.StatusOK {
+			t.Errorf("granted request: status = %d", status)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("a granted request waited for another secret's dialog")
+	}
+	close(answer)
+	if status := <-denied; status != http.StatusForbidden {
+		t.Errorf("denied request: status = %d", status)
 	}
 }
 

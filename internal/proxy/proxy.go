@@ -25,8 +25,8 @@ type Proxy struct {
 	// Transport reaches the real servers. Nil verifies them against the host's root CAs.
 	Transport *http.Transport
 
-	mu     sync.Mutex // one dialog at a time, and guards grants
-	grants map[string]bool
+	dialog sync.Mutex // one dialog at a time
+	grants sync.Map   // "secret host" pairs approved until restart
 }
 
 func (p *Proxy) Handler() http.Handler {
