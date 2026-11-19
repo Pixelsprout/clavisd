@@ -77,6 +77,11 @@ type Store struct {
 
 var nameRE = regexp.MustCompile(`^[a-z0-9-]+$`)
 
+// StubPattern matches every stub that AddSecret creates.
+var StubPattern = regexp.MustCompile(`clavis_stub_[a-z0-9-]+_[0-9a-f]{16}`)
+
+var ErrNotFound = errors.New("not found")
+
 func Create(ctx context.Context, path string, m Meta) (err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create database directory: %w", err)
@@ -179,6 +184,21 @@ func (s *Store) ListSecrets(ctx context.Context) (secrets []Secret, err error) {
 		return nil, fmt.Errorf("read secrets: %w", err)
 	}
 	return secrets, nil
+}
+
+func (s *Store) GetSecretByStub(ctx context.Context, stub string) (Secret, error) {
+	var sec Secret
+	var hosts string
+	err := s.db.QueryRowContext(ctx, `SELECT name, stub, hosts, sealed, created_at FROM secrets WHERE stub = ?`, stub).
+		Scan(&sec.Name, &sec.Stub, &hosts, &sec.sealed, &sec.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Secret{}, fmt.Errorf("secret for stub %s: %w", stub, ErrNotFound)
+	}
+	if err != nil {
+		return Secret{}, fmt.Errorf("query secret: %w", err)
+	}
+	sec.Hosts = strings.Split(hosts, ",")
+	return sec, nil
 }
 
 func (s *Store) DeleteSecret(ctx context.Context, name string) error {

@@ -1,12 +1,8 @@
 // Package prompt asks the user to approve one use of a secret.
+// Each operating system has its own Ask, in prompt_<os>.go.
 package prompt
 
-import (
-	"context"
-	"fmt"
-	"os/exec"
-	"strings"
-)
+import "fmt"
 
 type Decision string
 
@@ -24,28 +20,17 @@ type Request struct {
 	Path   string
 }
 
-// The message arrives as an argument and is never spliced into the script,
-// because the VM controls the URL.
-const script = `on run argv
-	display dialog (item 1 of argv) with title "Clavis" buttons {"Deny", "Allow once", "Allow until restart"} default button "Deny" with icon caution giving up after 60
-end run`
+const (
+	labelDeny    = "Deny"
+	labelOnce    = "Allow once"
+	labelSession = "Allow until restart"
+	// The dialog closes itself after this time, which counts as a timeout.
+	timeoutSeconds = "60"
+)
 
-// Ask shows a macOS dialog. The client's ctx closes it if the client gives up first.
-func Ask(ctx context.Context, r Request) (Decision, error) {
+// message is given to the dialog tool as plain data, never as script or markup,
+// because the VM controls the URL.
+func (r Request) message() string {
 	// A long path must not push the host line out of view.
-	message := fmt.Sprintf("Use secret %q?\n\nHost: %s\n%s %.200s", r.Secret, r.Host, r.Method, r.Path)
-	out, err := exec.CommandContext(ctx, "osascript", "-e", script, message).Output()
-	if err != nil {
-		return Deny, fmt.Errorf("show dialog: %w", err)
-	}
-	switch result := string(out); {
-	case strings.Contains(result, "gave up:true"):
-		return Timeout, nil
-	case strings.HasPrefix(result, "button returned:Allow once"):
-		return AllowOnce, nil
-	case strings.HasPrefix(result, "button returned:Allow until restart"):
-		return AllowSession, nil
-	default:
-		return Deny, nil
-	}
+	return fmt.Sprintf("Use secret %q?\n\nHost: %s\n%s %.200s", r.Secret, r.Host, r.Method, r.Path)
 }
