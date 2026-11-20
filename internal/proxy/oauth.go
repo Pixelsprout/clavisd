@@ -32,7 +32,8 @@ var (
 
 // tokenExchange is one OAuth token request, kept until its response arrives.
 type tokenExchange struct {
-	refresh bool // the request carried a stored refresh token, so the response is not a new login
+	request *http.Request // the request before any stub is filled, for the dialog and the audit log
+	refresh bool          // the request carried a stored refresh token, so the response is not a new login
 }
 
 // openTokenExchange returns nil unless req is an OAuth token request. It fills in a refresh token if req has one.
@@ -50,7 +51,7 @@ func (p *Proxy) openTokenExchange(req *http.Request) (*tokenExchange, error) {
 	if !hasGrantType(body, isForm) {
 		return nil, nil
 	}
-	exchange := &tokenExchange{}
+	exchange := &tokenExchange{request: req.Clone(req.Context())}
 
 	stub := string(store.StubPattern.Find(body))
 	if stub == "" {
@@ -68,13 +69,16 @@ func (p *Proxy) openTokenExchange(req *http.Request) (*tokenExchange, error) {
 		return exchange, nil
 	}
 
-	token, err := p.use(req, sec)
-	if err != nil {
-		return nil, fmt.Errorf("use secret %s: %w", sec.Name, err)
+	if err := p.record(req, sec.Name, p.approve(req, sec)); err != nil {
+		return nil, fmt.Errorf("approve secret %s: %w", sec.Name, err)
 	}
-	encoded := jsonEscaper.Replace(token)
+	token, err := sec.Decrypt(p.DBEK)
+	if err != nil {
+		return nil, fmt.Errorf("fill refresh token: %w", err)
+	}
+	encoded := jsonEscaper.Replace(string(token))
 	if isForm {
-		encoded = url.QueryEscape(token)
+		encoded = url.QueryEscape(string(token))
 	}
 	body = bytes.ReplaceAll(body, []byte(stub), []byte(encoded))
 	req.Body = io.NopCloser(bytes.NewReader(body))
@@ -106,7 +110,8 @@ func hasGrantType(body []byte, isForm bool) bool {
 }
 
 // keepTokens stores the tokens of a token response and leaves stubs in resp. On an error, the caller must block resp.
-func (p *Proxy) keepTokens(req *http.Request, resp *http.Response, exchange *tokenExchange) error {
+func (p *Proxy) keepTokens(resp *http.Response, exchange *tokenExchange) error {
+	req := exchange.request
 	if resp.StatusCode >= http.StatusMultipleChoices {
 		return nil // a redirect or an error holds no tokens
 	}

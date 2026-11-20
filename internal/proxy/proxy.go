@@ -70,7 +70,7 @@ func (p *Proxy) Handler() http.Handler {
 		if !isTokenRequest || resp == nil {
 			return resp
 		}
-		if err := p.keepTokens(ctx.Req, resp, exchange); err != nil {
+		if err := p.keepTokens(resp, exchange); err != nil {
 			return refuse(ctx.Req, err)
 		}
 		return resp
@@ -83,6 +83,7 @@ func (p *Proxy) handleRequest(req *http.Request) (*tokenExchange, error) {
 	host := store.HostOf(req.URL)
 	logger := slog.With("method", req.Method, "host", host)
 
+	var approved []store.Secret
 	for _, stub := range findStubs(req) {
 		sec, err := p.Store.GetSecretByStub(req.Context(), stub)
 		if errors.Is(err, store.ErrNotFound) {
@@ -97,30 +98,26 @@ func (p *Proxy) handleRequest(req *http.Request) (*tokenExchange, error) {
 			logger.Warn("Stub sent to unbound host, left unfilled", "secret", sec.Name)
 			continue
 		}
-		value, err := p.use(req, sec)
-		if err != nil {
-			return nil, fmt.Errorf("use secret %s: %w", sec.Name, err)
+		if err := p.record(req, sec.Name, p.approve(req, sec)); err != nil {
+			return nil, fmt.Errorf("approve secret %s: %w", sec.Name, err)
 		}
-		fillStub(req, stub, value)
+		approved = append(approved, sec)
 	}
 
 	exchange, err := p.openTokenExchange(req)
 	if err != nil {
 		return nil, fmt.Errorf("open token exchange: %w", err)
 	}
-	return exchange, nil
-}
 
-// use returns the value of sec, after the user approved this use and the audit log recorded it.
-func (p *Proxy) use(req *http.Request, sec store.Secret) (string, error) {
-	if err := p.record(req, sec.Name, p.approve(req, sec)); err != nil {
-		return "", fmt.Errorf("approve: %w", err)
+	// Nothing above changed the URL or the headers, so no dialog or audit entry can show a secret.
+	for _, sec := range approved {
+		value, err := sec.Decrypt(p.DBEK)
+		if err != nil {
+			return nil, fmt.Errorf("fill stub: %w", err)
+		}
+		fillStub(req, sec.Stub, string(value))
 	}
-	value, err := sec.Decrypt(p.DBEK)
-	if err != nil {
-		return "", fmt.Errorf("decrypt: %w", err)
-	}
-	return string(value), nil
+	return exchange, nil
 }
 
 // refuse logs why a request is blocked and returns the response that the VM gets in its place.

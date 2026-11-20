@@ -1,13 +1,17 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -54,6 +58,7 @@ func (u *upstream) received() []string {
 // fixture is a running proxy with one secret, and a client that goes through it.
 type fixture struct {
 	proxy  *Proxy       // the proxy under test
+	dbPath string       // database file of the proxy
 	client *http.Client // sends requests through the proxy and trusts its CA
 	bound  *upstream    // the secret is bound to this server only
 	stub   string       // the stub that get sends
@@ -74,13 +79,13 @@ func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "clavis.db")
-	if err := store.Create(ctx, path, store.Meta{
+	f.dbPath = filepath.Join(t.TempDir(), "clavis.db")
+	if err := store.Create(ctx, f.dbPath, store.Meta{
 		Backend: store.BackendPassphrase, KDFSalt: []byte("salt"), WrappedDBEK: []byte("dbek"), CACert: certPEM, CAKey: keyPEM,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(path)
+	st, err := store.Open(f.dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,6 +235,41 @@ func TestOpenDialogDoesNotBlockGrantedSecret(t *testing.T) {
 	close(answer)
 	if status := <-denied; status != http.StatusForbidden {
 		t.Errorf("denied request: status = %d", status)
+	}
+}
+
+func TestFilledSecretIsNeverShownOrStored(t *testing.T) {
+	f := newFixture(t, prompt.AllowOnce)
+	host := f.bound.Listener.Addr().String()
+	other, err := f.proxy.Store.AddSecret(t.Context(), f.proxy.DBEK, store.KindStatic, "other", []string{host}, []byte("other-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shown []prompt.Request
+	f.proxy.Ask = func(_ context.Context, r prompt.Request) (prompt.Decision, error) {
+		shown = append(shown, r)
+		return prompt.AllowOnce, nil
+	}
+
+	// The first stub is in the query, so it is already filled when the proxy asks about the second.
+	inQuery := f.stub
+	f.stub = other
+	if status := f.get(t, f.bound.URL+"/?key="+inQuery, false); status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	if got := f.bound.received(); len(got) != 1 || got[0] != "Bearer other-token" {
+		t.Fatalf("upstream received %q", got)
+	}
+	// Both dialogs show the query as the VM sent it, with the stub.
+	if dialogs := fmt.Sprint(shown); len(shown) != 2 || strings.Contains(dialogs, realToken) || shown[1].Path != "/?key="+inQuery {
+		t.Fatalf("dialogs showed %s", dialogs)
+	}
+	database, err := os.ReadFile(f.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(database, []byte(realToken)) {
+		t.Fatal("the database file holds a secret in plaintext")
 	}
 }
 
