@@ -2,10 +2,18 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
+	"clavisd/internal/oauth"
 	"clavisd/internal/store"
 )
 
@@ -15,7 +23,7 @@ func TestSecretLifecycle(t *testing.T) {
 	var out bytes.Buffer
 	app := App{
 		DBPath:     filepath.Join(t.TempDir(), "clavis.db"),
-		Passphrase: func(string) ([]byte, error) { return []byte(passphrase), nil },
+		AskHidden:  func(string) ([]byte, error) { return []byte(passphrase), nil },
 		ReadSecret: func() ([]byte, error) { return []byte("token\n"), nil },
 		Out:        &out,
 	}
@@ -52,5 +60,77 @@ func TestSecretLifecycle(t *testing.T) {
 	passphrase = "wrong"
 	if err := app.Import(ctx, "postman", []string{"api.getpostman.com"}); err == nil {
 		t.Fatal("Import worked with the wrong passphrase")
+	}
+}
+
+func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
+	ctx := t.Context()
+	var out bytes.Buffer
+
+	// The provider records the token request and answers with real tokens.
+	var request map[string]string
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		if _, err := w.Write([]byte(`{"access_token":"real-access","refresh_token":"real-refresh","expires_in":3600}`)); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(provider.Close)
+	acme := oauth.Provider{
+		ClientID: "client", AuthorizeURL: "https://auth.acme.test/authorize?code=true", TokenURL: provider.URL,
+		RedirectURL: "https://auth.acme.test/callback", Scopes: []string{"read", "write"},
+		Hosts: []string{"api.acme.test"}, Setup: "export ACME_TOKEN=%s",
+	}
+
+	var loginURL *url.URL
+	app := App{
+		DBPath:    filepath.Join(t.TempDir(), "clavis.db"),
+		Providers: map[string]oauth.Provider{"acme": acme},
+		Out:       &out,
+		AskHidden: func(label string) ([]byte, error) {
+			if !strings.HasPrefix(label, "Paste") {
+				return []byte("correct horse"), nil
+			}
+			// The user opens the printed page, approves, and pastes the code that the page shows.
+			var err error
+			if loginURL, err = url.Parse(regexp.MustCompile(`https://\S+`).FindString(out.String())); err != nil {
+				return nil, err
+			}
+			return []byte("the-code#" + loginURL.Query().Get("state") + "\n"), nil
+		},
+	}
+	if err := app.Init(ctx, "passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(app.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	app.Store = st
+
+	if err := app.Login(ctx, "acme"); err != nil {
+		t.Fatal(err)
+	}
+	// The provider checks that the verifier matches the challenge from the login page.
+	challenge := sha256.Sum256([]byte(request["code_verifier"]))
+	if request["code"] != "the-code" || loginURL.Query().Get("code_challenge") != base64.RawURLEncoding.EncodeToString(challenge[:]) {
+		t.Fatalf("token request = %v for login URL %s", request, loginURL)
+	}
+	if loginURL.Query().Get("code") != "true" || loginURL.Query().Get("scope") != "read write" {
+		t.Fatalf("login URL = %s", loginURL)
+	}
+	if !strings.Contains(out.String(), "export ACME_TOKEN=clavis_stub_acme_") || strings.Contains(out.String(), "real-") {
+		t.Fatalf("printed %q", out.String())
+	}
+	secrets, err := st.ListSecrets(ctx)
+	if err != nil || len(secrets) != 1 || secrets[0].Kind != store.KindOAuth || secrets[0].Hosts[0] != "api.acme.test" {
+		t.Fatalf("stored %+v, %v", secrets, err)
 	}
 }

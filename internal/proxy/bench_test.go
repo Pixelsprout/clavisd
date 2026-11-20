@@ -183,7 +183,7 @@ func BenchmarkHandle(b *testing.B) {
 					if withStub {
 						req.Header.Set("Authorization", "Bearer "+stub)
 					}
-					if _, err := p.handleRequest(req); err != nil {
+					if err := p.handleRequest(req); err != nil {
 						b.Fatal(err)
 					}
 				}

@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/elazarl/goproxy"
 
+	"clavisd/internal/oauth"
 	"clavisd/internal/prompt"
 	"clavisd/internal/store"
 )
@@ -23,9 +25,6 @@ var (
 
 	// errTimeout means that nobody answered the dialog in time.
 	errTimeout = errors.New("approval timed out")
-
-	// errTokenResponse means that a token response cannot be parsed, so its tokens cannot be removed.
-	errTokenResponse = errors.New("unreadable token response")
 )
 
 // Proxy is the state of the daemon. Set the exported fields, then call Handler.
@@ -36,9 +35,11 @@ type Proxy struct {
 	CA        tls.Certificate                                                // signs the certificates that the VM sees
 	Ask       func(context.Context, prompt.Request) (prompt.Decision, error) // shows the approval dialog
 	Transport *http.Transport                                                // reaches the real servers; nil uses the host's root CAs
+	Providers map[string]oauth.Provider                                      // where to refresh each login, by secret name
 
-	dialog sync.Mutex // one dialog at a time
-	grants sync.Map   // "secret host" pairs approved until restart
+	dialog  sync.Mutex // one dialog at a time
+	grants  sync.Map   // "secret host" pairs approved until restart
+	refresh sync.Mutex // one token refresh at a time
 }
 
 // Handler returns the HTTP proxy that the VM connects to.
@@ -55,31 +56,16 @@ func (p *Proxy) Handler() http.Handler {
 		return mitm, host
 	})
 	gp.OnRequest().DoFunc(func(req *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
-		exchange, err := p.handleRequest(req)
-		if err != nil {
+		if err := p.handleRequest(req); err != nil {
 			return req, refuse(req, err)
 		}
-		// The response hook needs the exchange to know that tokens come back.
-		if exchange != nil {
-			ctx.UserData = exchange
-		}
 		return req, nil
-	})
-	gp.OnResponse().DoFunc(func(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
-		exchange, isTokenRequest := ctx.UserData.(*tokenExchange)
-		if !isTokenRequest || resp == nil {
-			return resp
-		}
-		if err := p.keepTokens(resp, exchange); err != nil {
-			return refuse(ctx.Req, err)
-		}
-		return resp
 	})
 	return gp
 }
 
-// handleRequest swaps the stubs in req for their secrets. It returns the exchange if req is an OAuth token request.
-func (p *Proxy) handleRequest(req *http.Request) (*tokenExchange, error) {
+// handleRequest swaps the stubs in req for their secrets.
+func (p *Proxy) handleRequest(req *http.Request) error {
 	host := store.HostOf(req.URL)
 	logger := slog.With("method", req.Method, "host", host)
 
@@ -91,7 +77,7 @@ func (p *Proxy) handleRequest(req *http.Request) (*tokenExchange, error) {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("load secret: %w", err)
+			return fmt.Errorf("load secret: %w", err)
 		}
 		// A stub is worthless to any other host, so the request goes out unfilled.
 		if req.URL.Scheme != "https" || !slices.Contains(sec.Hosts, host) {
@@ -99,25 +85,41 @@ func (p *Proxy) handleRequest(req *http.Request) (*tokenExchange, error) {
 			continue
 		}
 		if err := p.record(req, sec.Name, p.approve(req, sec)); err != nil {
-			return nil, fmt.Errorf("approve secret %s: %w", sec.Name, err)
+			return fmt.Errorf("approve secret %s: %w", sec.Name, err)
 		}
 		approved = append(approved, sec)
 	}
 
-	exchange, err := p.openTokenExchange(req)
-	if err != nil {
-		return nil, fmt.Errorf("open token exchange: %w", err)
-	}
-
-	// Nothing above changed the URL or the headers, so no dialog or audit entry can show a secret.
+	// Nothing is decrypted or filled before every approval, so no dialog or audit entry can show a secret.
 	for _, sec := range approved {
+		value, err := p.reveal(req.Context(), sec)
+		if err != nil {
+			return fmt.Errorf("fill stub: %w", err)
+		}
+		fillStub(req, sec.Stub, value)
+	}
+	return nil
+}
+
+// reveal returns what goes in place of a stub: the value of a static secret, or the access token of a login.
+func (p *Proxy) reveal(ctx context.Context, sec store.Secret) (string, error) {
+	if sec.Kind != store.KindOAuth {
 		value, err := sec.Decrypt(p.DBEK)
 		if err != nil {
-			return nil, fmt.Errorf("fill stub: %w", err)
+			return "", fmt.Errorf("read secret: %w", err)
 		}
-		fillStub(req, sec.Stub, string(value))
+		return string(value), nil
 	}
-	return exchange, nil
+	login, err := p.readLogin(sec)
+	if err != nil {
+		return "", fmt.Errorf("read login: %w", err)
+	}
+	if time.Until(login.ExpiresAt) < refreshMargin {
+		if login, err = p.refreshLogin(ctx, sec.Name); err != nil {
+			return "", fmt.Errorf("refresh login %s: %w", sec.Name, err)
+		}
+	}
+	return login.AccessToken, nil
 }
 
 // refuse logs why a request is blocked and returns the response that the VM gets in its place.
@@ -128,8 +130,6 @@ func refuse(req *http.Request, err error) *http.Response {
 		status, level = http.StatusForbidden, slog.LevelInfo
 	case errors.Is(err, errTimeout):
 		status, level = http.StatusGatewayTimeout, slog.LevelInfo
-	case errors.Is(err, errTokenResponse):
-		status = http.StatusBadGateway
 	}
 	slog.Log(req.Context(), level, "Request blocked", "method", req.Method, "host", req.URL.Host, "status", status, "error", err)
 	// The VM gets the status only. The cause stays in the log on the host.

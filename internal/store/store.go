@@ -199,7 +199,7 @@ func (s *Store) AddSecret(ctx context.Context, dbek []byte, kind Kind, name stri
 	return sec.Stub, nil
 }
 
-// AddSecretOAuth stores an OAuth token and returns its stub. A refreshed token replaces the old value.
+// AddSecretOAuth stores a login and returns its stub. A login with a known name replaces the value and the hosts.
 func (s *Store) AddSecretOAuth(ctx context.Context, dbek []byte, name string, hosts []string, value []byte) (string, error) {
 	sec, err := s.GetSecretByName(ctx, name)
 	if errors.Is(err, ErrNotFound) {
@@ -215,12 +215,14 @@ func (s *Store) AddSecretOAuth(ctx context.Context, dbek []byte, name string, ho
 	if sec.Kind != KindOAuth {
 		return "", fmt.Errorf("the name %q belongs to a %s secret, which a login must not replace", name, sec.Kind)
 	}
-	// A refreshed token keeps its stub and hosts, so the stub in the VM stays valid.
+	// The stub stays, so what the VM holds keeps working after a refresh or a new login.
+	sec.Hosts = hosts
 	sealed, err := sec.seal(dbek, value)
 	if err != nil {
 		return "", fmt.Errorf("seal secret: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE secrets SET sealed = ? WHERE name = ?`, sealed, name); err != nil {
+	_, err = s.db.ExecContext(ctx, `UPDATE secrets SET hosts = ?, sealed = ? WHERE name = ?`, strings.Join(hosts, ","), sealed, name)
+	if err != nil {
 		return "", fmt.Errorf("update secret: %w", err)
 	}
 	return sec.Stub, nil

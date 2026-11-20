@@ -19,6 +19,7 @@ const usage = `usage: clavisd <command> [flags]
   import        store a secret, print its stub   --name NAME --hosts HOST[,HOST...]
   list          show secret metadata
   delete        remove a secret                  --name NAME
+  login         log in to an OAuth provider      --name PROVIDER
   ca            print the CA certificate for the VM
   serve         run the proxy                   [--listen ADDR]
   audit-verify  check the audit log chain`
@@ -38,7 +39,7 @@ func run(args []string) (err error) {
 	}
 	flags := flag.NewFlagSet(args[0], flag.ExitOnError)
 	backend := flags.String("backend", "passphrase", "master key backend")
-	name := flags.String("name", "", "secret name")
+	name := flags.String("name", "", "secret or provider name")
 	hosts := flags.String("hosts", "", "comma-separated exact hosts the secret may be sent to")
 	listen := flags.String("listen", "127.0.0.1:8177", "proxy listen address")
 	if err := flags.Parse(args[1:]); err != nil {
@@ -70,6 +71,8 @@ func run(args []string) (err error) {
 		err = app.List(ctx)
 	case "delete":
 		err = app.Delete(ctx, *name)
+	case "login":
+		err = app.Login(ctx, *name)
 	case "ca":
 		err = app.CA(ctx)
 	case "serve":

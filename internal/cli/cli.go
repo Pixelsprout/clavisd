@@ -5,20 +5,26 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"golang.org/x/term"
 
 	"clavisd/internal/crypto"
+	"clavisd/internal/oauth"
 	"clavisd/internal/prompt"
 	"clavisd/internal/proxy"
 	"clavisd/internal/store"
@@ -33,7 +39,8 @@ var (
 type App struct {
 	DBPath     string                             // database file
 	Store      *store.Store                       // open database; every command except Init needs it
-	Passphrase func(label string) ([]byte, error) // asks for the passphrase
+	Providers  map[string]oauth.Provider          // OAuth providers of the login command, by name
+	AskHidden  func(label string) ([]byte, error) // asks on the terminal, without echo
 	ReadSecret func() ([]byte, error)             // reads the secret to import
 	Out        io.Writer                          // where command output goes
 }
@@ -48,7 +55,7 @@ func Default() (App, error) {
 		}
 		path = filepath.Join(dir, "clavisd", "clavis.db")
 	}
-	return App{DBPath: path, Passphrase: readTTY, ReadSecret: readSecret, Out: os.Stdout}, nil
+	return App{DBPath: path, Providers: oauth.Providers, AskHidden: readTTY, ReadSecret: readSecret, Out: os.Stdout}, nil
 }
 
 // Init creates the database, with a new DBEK and a new interception CA.
@@ -60,11 +67,11 @@ func (a App) Init(ctx context.Context, backend string) error {
 	if _, err := os.Stat(a.DBPath); err == nil {
 		return fmt.Errorf("database %s already exists", a.DBPath)
 	}
-	passphrase, err := a.Passphrase("New passphrase: ")
+	passphrase, err := a.AskHidden("New passphrase: ")
 	if err != nil {
 		return fmt.Errorf("read passphrase: %w", err)
 	}
-	repeat, err := a.Passphrase("Repeat passphrase: ")
+	repeat, err := a.AskHidden("Repeat passphrase: ")
 	if err != nil {
 		return fmt.Errorf("read passphrase: %w", err)
 	}
@@ -156,6 +163,57 @@ func (a App) List(ctx context.Context) error {
 	return nil
 }
 
+// Login logs in to a provider in the browser, stores the login and prints how to use its stub in the VM.
+func (a App) Login(ctx context.Context, name string) error {
+	provider, ok := a.Providers[name]
+	if !ok {
+		return fmt.Errorf("unknown provider %q (valid: %s)", name, strings.Join(slices.Sorted(maps.Keys(a.Providers)), ", "))
+	}
+	// Asked first, so a wrong passphrase does not waste a login.
+	_, dbek, err := a.unlock(ctx)
+	if err != nil {
+		return fmt.Errorf("unlock database: %w", err)
+	}
+	random, err := crypto.RandomBytes(64)
+	if err != nil {
+		return fmt.Errorf("generate login secrets: %w", err)
+	}
+	state := base64.RawURLEncoding.EncodeToString(random[:32])
+	verifier := base64.RawURLEncoding.EncodeToString(random[32:])
+	loginURL, err := provider.LoginURL(state, verifier)
+	if err != nil {
+		return fmt.Errorf("build login URL: %w", err)
+	}
+	if _, err := fmt.Fprintf(a.Out, "Open this page and approve the login:\n\n%s\n\n", loginURL); err != nil {
+		return fmt.Errorf("print login URL: %w", err)
+	}
+	pasted, err := a.AskHidden("Paste the code from the page: ")
+	if err != nil {
+		return fmt.Errorf("read code: %w", err)
+	}
+	// The page shows the code as "code#state".
+	code, pastedState, hasState := strings.Cut(strings.TrimSpace(string(pasted)), "#")
+	if hasState && pastedState != state {
+		return errors.New("the code is from another login attempt")
+	}
+	login, err := provider.Exchange(ctx, &http.Client{Timeout: 30 * time.Second}, code, state, verifier)
+	if err != nil {
+		return fmt.Errorf("log in: %w", err)
+	}
+	value, err := json.Marshal(login)
+	if err != nil {
+		return fmt.Errorf("encode login: %w", err)
+	}
+	stub, err := a.Store.AddSecretOAuth(ctx, dbek, name, provider.Hosts, value)
+	if err != nil {
+		return fmt.Errorf("store login: %w", err)
+	}
+	if _, err := fmt.Fprintf(a.Out, "Logged in. Run this in the VM:\n\n"+provider.Setup+"\n", stub); err != nil {
+		return fmt.Errorf("print stub: %w", err)
+	}
+	return nil
+}
+
 // Delete removes a secret. The stub in the VM stops working.
 func (a App) Delete(ctx context.Context, name string) error {
 	if err := a.Store.DeleteSecret(ctx, name); err != nil {
@@ -194,7 +252,7 @@ func (a App) Serve(ctx context.Context, listen string) error {
 	if err != nil {
 		return fmt.Errorf("derive audit key: %w", err)
 	}
-	p := &proxy.Proxy{Store: a.Store, DBEK: dbek, AuditKey: auditKey, CA: ca, Ask: prompt.Ask}
+	p := &proxy.Proxy{Store: a.Store, DBEK: dbek, AuditKey: auditKey, CA: ca, Ask: prompt.Ask, Providers: a.Providers}
 	slog.Info("Listening", "addr", listen)
 	server := &http.Server{Addr: listen, Handler: p.Handler()}
 	if err := server.ListenAndServe(); err != nil {
@@ -232,7 +290,7 @@ func (a App) unlock(ctx context.Context) (store.Meta, []byte, error) {
 	if meta.Backend != store.BackendPassphrase {
 		return store.Meta{}, nil, fmt.Errorf("unknown backend %q", meta.Backend)
 	}
-	passphrase, err := a.Passphrase("Passphrase: ")
+	passphrase, err := a.AskHidden("Passphrase: ")
 	if err != nil {
 		return store.Meta{}, nil, fmt.Errorf("read passphrase: %w", err)
 	}

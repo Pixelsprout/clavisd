@@ -119,21 +119,21 @@ func TestAuditChainDetectsTampering(t *testing.T) {
 	}
 }
 
-func TestAddSecretOAuthKeepsStubAndHostsOnRefresh(t *testing.T) {
+func TestNewLoginKeepsTheStubAndTakesTheNewHosts(t *testing.T) {
 	s := newStore(t)
 	ctx := t.Context()
-	first, err := s.AddSecretOAuth(ctx, testKey, "login-access", []string{"auth.acme.test"}, []byte("old"))
+	first, err := s.AddSecretOAuth(ctx, testKey, "acme", []string{"api.acme.test"}, []byte("old"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := s.AddSecretOAuth(ctx, testKey, "login-access", []string{"evil.example"}, []byte("new"))
+	second, err := s.AddSecretOAuth(ctx, testKey, "acme", []string{"api2.acme.test"}, []byte("new"))
 	if err != nil || second != first {
 		t.Fatalf("second AddSecretOAuth = %q, %v; want the first stub %q", second, err, first)
 	}
 	sec := onlySecret(t, s)
 	value, err := sec.Decrypt(testKey)
-	if err != nil || string(value) != "new" || sec.Hosts[0] != "auth.acme.test" {
-		t.Fatalf("secret = %q for %v, %v", value, sec.Hosts, err)
+	if err != nil || string(value) != "new" || sec.Hosts[0] != "api2.acme.test" || sec.Kind != KindOAuth {
+		t.Fatalf("secret = %q for %v, kind %s, %v", value, sec.Hosts, sec.Kind, err)
 	}
 }
 
