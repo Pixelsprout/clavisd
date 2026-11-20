@@ -1,46 +1,72 @@
 package proxy
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"clavisd/internal/prompt"
 	"clavisd/internal/store"
 )
 
-// Decisions the proxy makes itself, next to the ones the user makes in the dialog.
 const (
+	// sessionGrant is the decision for a secret that the user already allowed until restart.
 	sessionGrant prompt.Decision = "session-grant"
+
+	// promptFailed is the decision when the dialog cannot be shown.
 	promptFailed prompt.Decision = "prompt-failed"
 )
-
-func allowed(decision prompt.Decision) bool {
-	return decision == prompt.AllowOnce || decision == prompt.AllowSession || decision == sessionGrant
-}
 
 // approve reuses a grant from this run of the daemon, or asks the user.
 func (p *Proxy) approve(req *http.Request, sec store.Secret) prompt.Decision {
 	// Checked before the dialog lock, so an open dialog never delays a granted secret.
-	grant := sec.Name + " " + req.URL.Host
+	grant := sec.Name + " " + store.HostOf(req.URL)
 	if _, ok := p.grants.Load(grant); ok {
 		return sessionGrant
 	}
 
 	p.dialog.Lock()
 	defer p.dialog.Unlock()
-	// The dialog this request waited behind may have granted it.
+	// The dialog that this request waited behind may have granted it.
 	if _, ok := p.grants.Load(grant); ok {
 		return sessionGrant
 	}
+	decision := p.ask(req, fmt.Sprintf("Use secret %q?", sec.Name))
+	if decision == prompt.AllowSession {
+		p.grants.Store(grant, true)
+	}
+	return decision
+}
+
+// ask shows the dialog. The caller holds the dialog lock.
+func (p *Proxy) ask(req *http.Request, question string) prompt.Decision {
 	decision, err := p.Ask(req.Context(), prompt.Request{
-		Secret: sec.Name, Method: req.Method, Host: req.URL.Host, Path: req.URL.RequestURI(),
+		Question: question, Method: req.Method, Host: store.HostOf(req.URL), Path: req.URL.RequestURI(),
 	})
 	if err != nil {
 		slog.Error("Ask for approval", "error", err)
 		return promptFailed
 	}
-	if decision == prompt.AllowSession {
-		p.grants.Store(grant, true)
-	}
 	return decision
+}
+
+// record writes a decision to the audit log. It returns an error unless the decision allows the request.
+func (p *Proxy) record(req *http.Request, secret string, decision prompt.Decision) error {
+	slog.Info("Decision", "secret", secret, "method", req.Method, "host", store.HostOf(req.URL), "decision", decision)
+	// No audit entry, no secret.
+	err := p.Store.AppendAudit(req.Context(), p.AuditKey, store.AuditEntry{
+		At: time.Now().UTC(), Secret: secret, Method: req.Method, URL: req.URL.String(), Decision: string(decision),
+	})
+	if err != nil {
+		return fmt.Errorf("append audit entry: %w", err)
+	}
+	switch decision {
+	case prompt.AllowOnce, prompt.AllowSession, sessionGrant:
+		return nil
+	case prompt.Timeout:
+		return errTimeout
+	default:
+		return errDenied
+	}
 }

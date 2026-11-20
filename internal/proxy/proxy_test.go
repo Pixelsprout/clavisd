@@ -17,15 +17,17 @@ import (
 	"clavisd/internal/store"
 )
 
+// realToken is the value of the secret in every fixture.
 const realToken = "real-token"
 
 // upstream is a TLS server that records the credentials it receives.
 type upstream struct {
-	*httptest.Server
-	mu   sync.Mutex
-	seen []string
+	*httptest.Server            // the server itself
+	mu               sync.Mutex // guards seen
+	seen             []string   // one credential per request received
 }
 
+// newUpstream starts a server that the test closes at its end.
 func newUpstream(t testing.TB) *upstream {
 	t.Helper()
 	u := &upstream{}
@@ -42,20 +44,23 @@ func newUpstream(t testing.TB) *upstream {
 	return u
 }
 
+// received returns the credentials of all requests so far.
 func (u *upstream) received() []string {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return u.seen
 }
 
+// fixture is a running proxy with one secret, and a client that goes through it.
 type fixture struct {
-	proxy  *Proxy
-	client *http.Client
-	bound  *upstream // the secret is bound to this server only
-	stub   string
-	asked  int
+	proxy  *Proxy       // the proxy under test
+	client *http.Client // sends requests through the proxy and trusts its CA
+	bound  *upstream    // the secret is bound to this server only
+	stub   string       // the stub that get sends
+	asked  int          // number of dialogs shown
 }
 
+// newFixture starts a proxy whose dialog always gives answer.
 func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 	t.Helper()
 	ctx := t.Context()
@@ -81,7 +86,7 @@ func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 	}
 	key := make([]byte, crypto.KeySize)
 	boundHost := f.bound.Listener.Addr().String()
-	if f.stub, err = st.AddSecret(ctx, key, "github", []string{boundHost}, []byte(realToken)); err != nil {
+	if f.stub, err = st.AddSecret(ctx, key, store.KindStatic, "github", []string{boundHost}, []byte(realToken)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -194,7 +199,7 @@ func TestOpenDialogDoesNotBlockGrantedSecret(t *testing.T) {
 	f.get(t, f.bound.URL, false) // grants the first secret until restart
 
 	host := f.bound.Listener.Addr().String()
-	stub, err := f.proxy.Store.AddSecret(t.Context(), f.proxy.DBEK, "other", []string{host}, []byte("other-token"))
+	stub, err := f.proxy.Store.AddSecret(t.Context(), f.proxy.DBEK, store.KindStatic, "other", []string{host}, []byte("other-token"))
 	if err != nil {
 		t.Fatal(err)
 	}

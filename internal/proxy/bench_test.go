@@ -18,11 +18,7 @@ import (
 	"clavisd/internal/store"
 )
 
-// Run every benchmark with:
-//
-//	go test ./internal/proxy -run '^$' -bench . -benchmem
-//
-// They use temp databases only.
+// Run every benchmark with: go test ./internal/proxy -run '^$' -bench . -benchmem
 
 // quiet drops the per-request log line, which would dominate the measurement.
 func quiet(b *testing.B) {
@@ -57,8 +53,7 @@ func get(b *testing.B, client *http.Client, url, stub string) {
 	}
 }
 
-// BenchmarkProxyParallel sends real requests through the whole proxy from many
-// clients at once. With a stub, every request also writes an audit entry.
+// BenchmarkProxyParallel sends requests through the whole proxy from many clients. A stub adds an audit entry.
 func BenchmarkProxyParallel(b *testing.B) {
 	quiet(b)
 	for _, clients := range []int{1, 100, 1000} {
@@ -72,9 +67,7 @@ func BenchmarkProxyParallel(b *testing.B) {
 					stub = f.stub
 				}
 
-				// Warm-up: each client holds one request open, so each gets its own
-				// connection. Opening them all in the timed part would measure the
-				// OS accept queue instead of the proxy.
+				// Warm-up: each client holds a request open to get its own connection, outside the timed part.
 				var holding atomic.Int64
 				release := make(chan struct{})
 				f.bound.Config.Handler = http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -113,15 +106,16 @@ func BenchmarkProxyParallel(b *testing.B) {
 	}
 }
 
+// zeros is an endless stream of zero bytes.
 type zeros struct{}
 
+// Read fills p with zeros.
 func (zeros) Read(p []byte) (int, error) {
 	clear(p)
 	return len(p), nil
 }
 
-// BenchmarkProxyDownload streams one large response, as a git clone does.
-// A proxy that buffered the body would show its size in B/op.
+// BenchmarkProxyDownload streams one large response. A proxy that buffered it would show its size in B/op.
 func BenchmarkProxyDownload(b *testing.B) {
 	quiet(b)
 	const size = 256 << 20
@@ -172,7 +166,7 @@ func BenchmarkHandle(b *testing.B) {
 				key := make([]byte, crypto.KeySize)
 				var stub string
 				for i := range secrets {
-					if stub, err = st.AddSecret(ctx, key, fmt.Sprintf("secret-%d", i), []string{"api.example.com"}, []byte("token")); err != nil {
+					if stub, err = st.AddSecret(ctx, key, store.KindStatic, fmt.Sprintf("secret-%d", i), []string{"api.example.com"}, []byte("token")); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -189,11 +183,8 @@ func BenchmarkHandle(b *testing.B) {
 					if withStub {
 						req.Header.Set("Authorization", "Bearer "+stub)
 					}
-					if resp := p.handle(req); resp != nil {
-						if err := resp.Body.Close(); err != nil {
-							b.Error(err)
-						}
-						b.Fatalf("blocked with status %d", resp.StatusCode)
+					if _, err := p.handleRequest(req); err != nil {
+						b.Fatal(err)
 					}
 				}
 			})

@@ -8,10 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +22,15 @@ import (
 	"clavisd/internal/crypto"
 )
 
-const schema = `
+const (
+	// BackendPassphrase derives the master key from a passphrase that the user types.
+	BackendPassphrase Backend = "passphrase"
+
+	KindStatic Kind = "static" // a secret that the user imported, such as an API key
+	KindOAuth  Kind = "oauth"  // a token that the proxy took from an OAuth login
+
+	// schema is applied once, by Create.
+	schema = `
 CREATE TABLE meta (
 	backend      TEXT NOT NULL,
 	kdf_salt     BLOB NOT NULL,
@@ -34,54 +43,77 @@ CREATE TABLE secrets (
 	stub       TEXT NOT NULL UNIQUE,
 	hosts      TEXT NOT NULL,
 	sealed     BLOB NOT NULL,
-	created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	kind       TEXT NOT NULL DEFAULT 'static'
 );
 CREATE TABLE audit (
 	id    INTEGER PRIMARY KEY AUTOINCREMENT,
 	entry TEXT NOT NULL,
 	mac   BLOB NOT NULL
 );`
+)
 
+var (
+	// ErrNotFound means that no secret has the given stub or name.
+	ErrNotFound = errors.New("not found")
+
+	// StubPattern matches every stub that AddSecret creates.
+	StubPattern = regexp.MustCompile(`clavis_stub_[a-z0-9-]+_[0-9a-f]{16}`)
+
+	// namePattern keeps a secret name safe to put inside a stub.
+	namePattern = regexp.MustCompile(`^[a-z0-9-]+$`)
+)
+
+// Backend names the way the master key is obtained.
 type Backend string
 
-const BackendPassphrase Backend = "passphrase"
+// Kind tells an imported secret from an OAuth token, so a login can never replace an imported secret.
+type Kind string
 
+// Meta is the single row of settings and wrapped keys.
 type Meta struct {
-	Backend     Backend
-	KDFSalt     []byte
-	WrappedDBEK []byte
-	CACert      []byte // PEM
-	CAKey       []byte // PEM, sealed with the DBEK
+	Backend     Backend // how the master key is obtained
+	KDFSalt     []byte  // salt for the passphrase key derivation
+	WrappedDBEK []byte  // database key, sealed with the master key
+	CACert      []byte  // interception CA certificate, PEM
+	CAKey       []byte  // interception CA key, PEM, sealed with the DBEK
 }
 
+// Secret is one stored credential. Its value stays sealed until Decrypt.
 type Secret struct {
-	Name      string
-	Stub      string
-	Hosts     []string
-	CreatedAt string // UTC, set by SQLite
-	sealed    []byte
+	Name      string   // unique name
+	Stub      string   // what the VM holds in place of the value
+	Hosts     []string // where the value may be sent: hosts, or the token URL of a refresh token
+	CreatedAt string   // UTC, set by SQLite
+	Kind      Kind     // imported secret or OAuth token
+	sealed    []byte   // the value, encrypted with the DBEK
 }
 
+// AuditEntry records one decision about one use of a secret.
 type AuditEntry struct {
-	At       time.Time `json:"at"`
-	Secret   string    `json:"secret"`
-	Method   string    `json:"method"`
-	URL      string    `json:"url"`
-	Decision string    `json:"decision"`
+	At       time.Time `json:"at"`       // time of the decision, UTC
+	Secret   string    `json:"secret"`   // name of the secret
+	Method   string    `json:"method"`   // HTTP method of the request
+	URL      string    `json:"url"`      // where the request went
+	Decision string    `json:"decision"` // what the user or the proxy decided
 }
 
+// Store is an open database.
 type Store struct {
-	db      *sql.DB
-	auditMu sync.Mutex
+	db      *sql.DB    // SQLite connection pool
+	auditMu sync.Mutex // one audit append at a time, so the chain cannot fork
 }
 
-var nameRE = regexp.MustCompile(`^[a-z0-9-]+$`)
+// HostOf returns the host of a URL in the form that secrets are bound to: lower case, no default port.
+func HostOf(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	if port := u.Port(); port != "" && port != "443" {
+		host = net.JoinHostPort(host, port)
+	}
+	return host
+}
 
-// StubPattern matches every stub that AddSecret creates.
-var StubPattern = regexp.MustCompile(`clavis_stub_[a-z0-9-]+_[0-9a-f]{16}`)
-
-var ErrNotFound = errors.New("not found")
-
+// Create makes a new database that holds m. It fails if the file exists.
 func Create(ctx context.Context, path string, m Meta) (err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create database directory: %w", err)
@@ -110,6 +142,7 @@ func Create(ctx context.Context, path string, m Meta) (err error) {
 	return nil
 }
 
+// Open opens a database that Create made.
 func Open(path string) (*Store, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, fmt.Errorf("find database (run `clavisd init` first): %w", err)
@@ -121,6 +154,7 @@ func Open(path string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
+// Close releases the database.
 func (s *Store) Close() error {
 	if err := s.db.Close(); err != nil {
 		return fmt.Errorf("close database: %w", err)
@@ -128,6 +162,7 @@ func (s *Store) Close() error {
 	return nil
 }
 
+// GetMeta returns the settings and wrapped keys.
 func (s *Store) GetMeta(ctx context.Context) (Meta, error) {
 	var m Meta
 	err := s.db.QueryRowContext(ctx, `SELECT backend, kdf_salt, wrapped_dbek, ca_cert, ca_key FROM meta`).
@@ -138,12 +173,11 @@ func (s *Store) GetMeta(ctx context.Context) (Meta, error) {
 	return m, nil
 }
 
-// AddSecret seals value and returns the stub that stands in for it inside the VM.
-func (s *Store) AddSecret(ctx context.Context, dbek []byte, name string, hosts []string, value []byte) (string, error) {
-	if !nameRE.MatchString(name) {
-		return "", fmt.Errorf("secret name %q must match %s", name, nameRE)
+// AddSecret stores a new secret and returns its stub. It fails if the name is taken.
+func (s *Store) AddSecret(ctx context.Context, dbek []byte, kind Kind, name string, hosts []string, value []byte) (string, error) {
+	if !namePattern.MatchString(name) {
+		return "", fmt.Errorf("secret name %q must match %s", name, namePattern)
 	}
-	hosts = canonicalHosts(hosts)
 	if len(hosts) == 0 || len(value) == 0 {
 		return "", errors.New("a secret needs a value and at least one host")
 	}
@@ -152,21 +186,49 @@ func (s *Store) AddSecret(ctx context.Context, dbek []byte, name string, hosts [
 		return "", fmt.Errorf("generate stub: %w", err)
 	}
 	// The random suffix stops one stub from being a substring of another.
-	stub := fmt.Sprintf("clavis_stub_%s_%x", name, suffix)
-	sealed, err := crypto.Seal(dbek, value, secretAAD(name, stub, hosts))
+	sec := Secret{Name: name, Stub: fmt.Sprintf("clavis_stub_%s_%x", name, suffix), Hosts: hosts}
+	sealed, err := sec.seal(dbek, value)
 	if err != nil {
 		return "", fmt.Errorf("seal secret: %w", err)
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO secrets (name, stub, hosts, sealed) VALUES (?, ?, ?, ?)`,
-		name, stub, strings.Join(hosts, ","), sealed)
+	_, err = s.db.ExecContext(ctx, `INSERT INTO secrets (name, stub, hosts, sealed, kind) VALUES (?, ?, ?, ?, ?)`,
+		sec.Name, sec.Stub, strings.Join(sec.Hosts, ","), sealed, kind)
 	if err != nil {
 		return "", fmt.Errorf("insert secret: %w", err)
 	}
-	return stub, nil
+	return sec.Stub, nil
 }
 
+// AddSecretOAuth stores an OAuth token and returns its stub. A refreshed token replaces the old value.
+func (s *Store) AddSecretOAuth(ctx context.Context, dbek []byte, name string, hosts []string, value []byte) (string, error) {
+	sec, err := s.GetSecretByName(ctx, name)
+	if errors.Is(err, ErrNotFound) {
+		stub, err := s.AddSecret(ctx, dbek, KindOAuth, name, hosts, value)
+		if err != nil {
+			return "", fmt.Errorf("add secret: %w", err)
+		}
+		return stub, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("find secret: %w", err)
+	}
+	if sec.Kind != KindOAuth {
+		return "", fmt.Errorf("the name %q belongs to a %s secret, which a login must not replace", name, sec.Kind)
+	}
+	// A refreshed token keeps its stub and hosts, so the stub in the VM stays valid.
+	sealed, err := sec.seal(dbek, value)
+	if err != nil {
+		return "", fmt.Errorf("seal secret: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE secrets SET sealed = ? WHERE name = ?`, sealed, name); err != nil {
+		return "", fmt.Errorf("update secret: %w", err)
+	}
+	return sec.Stub, nil
+}
+
+// ListSecrets returns every secret, sorted by name.
 func (s *Store) ListSecrets(ctx context.Context) (secrets []Secret, err error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, stub, hosts, sealed, created_at FROM secrets ORDER BY name`)
+	rows, err := s.db.QueryContext(ctx, `SELECT name, stub, hosts, sealed, created_at, kind FROM secrets ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("query secrets: %w", err)
 	}
@@ -174,7 +236,7 @@ func (s *Store) ListSecrets(ctx context.Context) (secrets []Secret, err error) {
 	for rows.Next() {
 		var sec Secret
 		var hosts string
-		if err := rows.Scan(&sec.Name, &sec.Stub, &hosts, &sec.sealed, &sec.CreatedAt); err != nil {
+		if err := rows.Scan(&sec.Name, &sec.Stub, &hosts, &sec.sealed, &sec.CreatedAt, &sec.Kind); err != nil {
 			return nil, fmt.Errorf("scan secret: %w", err)
 		}
 		sec.Hosts = strings.Split(hosts, ",")
@@ -186,21 +248,42 @@ func (s *Store) ListSecrets(ctx context.Context) (secrets []Secret, err error) {
 	return secrets, nil
 }
 
+// GetSecretByStub returns the secret that a stub stands for, or ErrNotFound.
 func (s *Store) GetSecretByStub(ctx context.Context, stub string) (Secret, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT name, stub, hosts, sealed, created_at, kind FROM secrets WHERE stub = ?`, stub)
+	sec, err := scanSecret(row)
+	if err != nil {
+		return Secret{}, fmt.Errorf("secret for stub %s: %w", stub, err)
+	}
+	return sec, nil
+}
+
+// GetSecretByName returns the secret with this name, or ErrNotFound.
+func (s *Store) GetSecretByName(ctx context.Context, name string) (Secret, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT name, stub, hosts, sealed, created_at, kind FROM secrets WHERE name = ?`, name)
+	sec, err := scanSecret(row)
+	if err != nil {
+		return Secret{}, fmt.Errorf("secret named %s: %w", name, err)
+	}
+	return sec, nil
+}
+
+// scanSecret reads the one secret that a query selected.
+func scanSecret(row *sql.Row) (Secret, error) {
 	var sec Secret
 	var hosts string
-	err := s.db.QueryRowContext(ctx, `SELECT name, stub, hosts, sealed, created_at FROM secrets WHERE stub = ?`, stub).
-		Scan(&sec.Name, &sec.Stub, &hosts, &sec.sealed, &sec.CreatedAt)
+	err := row.Scan(&sec.Name, &sec.Stub, &hosts, &sec.sealed, &sec.CreatedAt, &sec.Kind)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Secret{}, fmt.Errorf("secret for stub %s: %w", stub, ErrNotFound)
+		return Secret{}, ErrNotFound
 	}
 	if err != nil {
-		return Secret{}, fmt.Errorf("query secret: %w", err)
+		return Secret{}, fmt.Errorf("scan secret: %w", err)
 	}
 	sec.Hosts = strings.Split(hosts, ",")
 	return sec, nil
 }
 
+// DeleteSecret removes the secret with this name. It fails if there is none.
 func (s *Store) DeleteSecret(ctx context.Context, name string) error {
 	result, err := s.db.ExecContext(ctx, `DELETE FROM secrets WHERE name = ?`, name)
 	if err != nil {
@@ -216,21 +299,27 @@ func (s *Store) DeleteSecret(ctx context.Context, name string) error {
 	return nil
 }
 
-// Decrypt fails if the name, stub or host list changed since the secret was sealed.
+// seal encrypts value so that it opens only with this name, stub and host list.
+func (sec Secret) seal(dbek, value []byte) ([]byte, error) {
+	aad := []byte(sec.Name + "\n" + sec.Stub + "\n" + strings.Join(sec.Hosts, ","))
+	sealed, err := crypto.Seal(dbek, value, aad)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt secret %s: %w", sec.Name, err)
+	}
+	return sealed, nil
+}
+
+// Decrypt returns the value. It fails if the name, stub or host list changed since seal.
 func (sec Secret) Decrypt(dbek []byte) ([]byte, error) {
-	value, err := crypto.Open(dbek, sec.sealed, secretAAD(sec.Name, sec.Stub, sec.Hosts))
+	aad := []byte(sec.Name + "\n" + sec.Stub + "\n" + strings.Join(sec.Hosts, ","))
+	value, err := crypto.Open(dbek, sec.sealed, aad)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt secret %s: %w", sec.Name, err)
 	}
 	return value, nil
 }
 
-// Allows reports whether host is one of the exact hosts the secret is bound to.
-func (sec Secret) Allows(host string) bool {
-	return slices.Contains(sec.Hosts, normalizeHost(host))
-}
-
-// AppendAudit chains the entry to the one before it.
+// AppendAudit adds an entry and chains it to the entry before it.
 func (s *Store) AppendAudit(ctx context.Context, key []byte, e AuditEntry) error {
 	entry, err := json.Marshal(e)
 	if err != nil {
@@ -276,25 +365,4 @@ func (s *Store) VerifyAudit(ctx context.Context, key []byte) (count int, err err
 		return 0, fmt.Errorf("read audit log: %w", err)
 	}
 	return count, nil
-}
-
-func secretAAD(name, stub string, hosts []string) []byte {
-	return []byte(name + "\n" + stub + "\n" + strings.Join(hosts, ","))
-}
-
-// canonicalHosts gives the one form that is stored, compared and authenticated.
-func canonicalHosts(hosts []string) []string {
-	var out []string
-	for _, h := range hosts {
-		if h = normalizeHost(h); h != "" {
-			out = append(out, h)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
-}
-
-// normalizeHost drops the default HTTPS port. Any other port is part of the host.
-func normalizeHost(host string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ":443")
 }

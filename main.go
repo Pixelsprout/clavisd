@@ -12,6 +12,7 @@ import (
 	"clavisd/internal/store"
 )
 
+// usage is printed when the command line is wrong.
 const usage = `usage: clavisd <command> [flags]
 
   init          create the database             [--backend passphrase]
@@ -22,6 +23,7 @@ const usage = `usage: clavisd <command> [flags]
   serve         run the proxy                   [--listen ADDR]
   audit-verify  check the audit log chain`
 
+// main prints the error of run and sets the exit code.
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "clavisd:", err)
@@ -29,6 +31,7 @@ func main() {
 	}
 }
 
+// run parses the command line and runs one command.
 func run(args []string) (err error) {
 	if len(args) == 0 {
 		return fmt.Errorf("no command\n%s", usage)

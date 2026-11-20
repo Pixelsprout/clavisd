@@ -5,10 +5,11 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
-	"time"
 
 	"github.com/elazarl/goproxy"
 
@@ -16,19 +17,31 @@ import (
 	"clavisd/internal/store"
 )
 
+var (
+	// errDenied means that the user refused, or that the dialog failed.
+	errDenied = errors.New("denied")
+
+	// errTimeout means that nobody answered the dialog in time.
+	errTimeout = errors.New("approval timed out")
+
+	// errTokenResponse means that a token response cannot be parsed, so its tokens cannot be removed.
+	errTokenResponse = errors.New("unreadable token response")
+)
+
+// Proxy is the state of the daemon. Set the exported fields, then call Handler.
 type Proxy struct {
-	Store    *store.Store
-	DBEK     []byte
-	AuditKey []byte
-	CA       tls.Certificate
-	Ask      func(context.Context, prompt.Request) (prompt.Decision, error)
-	// Transport reaches the real servers. Nil verifies them against the host's root CAs.
-	Transport *http.Transport
+	Store     *store.Store                                                   // secrets and the audit log
+	DBEK      []byte                                                         // decrypts secrets
+	AuditKey  []byte                                                         // authenticates audit entries
+	CA        tls.Certificate                                                // signs the certificates that the VM sees
+	Ask       func(context.Context, prompt.Request) (prompt.Decision, error) // shows the approval dialog
+	Transport *http.Transport                                                // reaches the real servers; nil uses the host's root CAs
 
 	dialog sync.Mutex // one dialog at a time
 	grants sync.Map   // "secret host" pairs approved until restart
 }
 
+// Handler returns the HTTP proxy that the VM connects to.
 func (p *Proxy) Handler() http.Handler {
 	gp := goproxy.NewProxyHttpServer()
 	gp.Tr = p.Transport
@@ -41,63 +54,87 @@ func (p *Proxy) Handler() http.Handler {
 	gp.OnRequest().HandleConnectFunc(func(host string, _ *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
 		return mitm, host
 	})
-	gp.OnRequest().DoFunc(func(req *http.Request, _ *goproxy.ProxyCtx) (*http.Request, *http.Response) {
-		return req, p.handle(req)
+	gp.OnRequest().DoFunc(func(req *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
+		exchange, err := p.handleRequest(req)
+		if err != nil {
+			return req, refuse(req, err)
+		}
+		// The response hook needs the exchange to know that tokens come back.
+		if exchange != nil {
+			ctx.UserData = exchange
+		}
+		return req, nil
+	})
+	gp.OnResponse().DoFunc(func(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
+		exchange, isTokenRequest := ctx.UserData.(*tokenExchange)
+		if !isTokenRequest || resp == nil {
+			return resp
+		}
+		if err := p.keepTokens(ctx.Req, resp, exchange); err != nil {
+			return refuse(ctx.Req, err)
+		}
+		return resp
 	})
 	return gp
 }
 
-// handle fills the stubs in req. It returns nil to forward the request, or the response that blocks it.
-func (p *Proxy) handle(req *http.Request) *http.Response {
-	ctx := req.Context()
-	logger := slog.With("method", req.Method, "host", req.URL.Host)
+// handleRequest swaps the stubs in req for their secrets. It returns the exchange if req is an OAuth token request.
+func (p *Proxy) handleRequest(req *http.Request) (*tokenExchange, error) {
+	host := store.HostOf(req.URL)
+	logger := slog.With("method", req.Method, "host", host)
 
 	for _, stub := range findStubs(req) {
-		sec, err := p.Store.GetSecretByStub(ctx, stub)
+		sec, err := p.Store.GetSecretByStub(req.Context(), stub)
 		if errors.Is(err, store.ErrNotFound) {
 			logger.Warn("Unknown stub, left unfilled")
 			continue
 		}
 		if err != nil {
-			logger.Error("Load secret", "error", err)
-			return reply(req, http.StatusInternalServerError, "clavis: internal error")
+			return nil, fmt.Errorf("load secret: %w", err)
 		}
-		logger := logger.With("secret", sec.Name)
-
 		// A stub is worthless to any other host, so the request goes out unfilled.
-		// req.URL.Host is where the request really goes and whose certificate is verified.
-		if req.URL.Scheme != "https" || !sec.Allows(req.URL.Host) {
-			logger.Warn("Stub sent to unbound host, left unfilled")
+		if req.URL.Scheme != "https" || !slices.Contains(sec.Hosts, host) {
+			logger.Warn("Stub sent to unbound host, left unfilled", "secret", sec.Name)
 			continue
 		}
-
-		decision := p.approve(req, sec)
-		logger.Info("Secret requested", "decision", decision)
-		err = p.Store.AppendAudit(ctx, p.AuditKey, store.AuditEntry{
-			At: time.Now().UTC(), Secret: sec.Name, Method: req.Method, URL: req.URL.String(), Decision: string(decision),
-		})
+		value, err := p.use(req, sec)
 		if err != nil {
-			// No audit entry, no secret.
-			logger.Error("Append audit entry", "error", err)
-			return reply(req, http.StatusInternalServerError, "clavis: internal error")
+			return nil, fmt.Errorf("use secret %s: %w", sec.Name, err)
 		}
-		if decision == prompt.Timeout {
-			return reply(req, http.StatusGatewayTimeout, "clavis: approval timed out")
-		}
-		if !allowed(decision) {
-			return reply(req, http.StatusForbidden, "denied by clavis")
-		}
-
-		value, err := sec.Decrypt(p.DBEK)
-		if err != nil {
-			logger.Error("Decrypt secret", "error", err)
-			return reply(req, http.StatusInternalServerError, "clavis: internal error")
-		}
-		replaceStub(req, stub, string(value))
+		fillStub(req, stub, value)
 	}
-	return nil
+
+	exchange, err := p.openTokenExchange(req)
+	if err != nil {
+		return nil, fmt.Errorf("open token exchange: %w", err)
+	}
+	return exchange, nil
 }
 
-func reply(req *http.Request, status int, message string) *http.Response {
-	return goproxy.NewResponse(req, goproxy.ContentTypeText, status, message+"\n")
+// use returns the value of sec, after the user approved this use and the audit log recorded it.
+func (p *Proxy) use(req *http.Request, sec store.Secret) (string, error) {
+	if err := p.record(req, sec.Name, p.approve(req, sec)); err != nil {
+		return "", fmt.Errorf("approve: %w", err)
+	}
+	value, err := sec.Decrypt(p.DBEK)
+	if err != nil {
+		return "", fmt.Errorf("decrypt: %w", err)
+	}
+	return string(value), nil
+}
+
+// refuse logs why a request is blocked and returns the response that the VM gets in its place.
+func refuse(req *http.Request, err error) *http.Response {
+	status, level := http.StatusInternalServerError, slog.LevelError
+	switch {
+	case errors.Is(err, errDenied):
+		status, level = http.StatusForbidden, slog.LevelInfo
+	case errors.Is(err, errTimeout):
+		status, level = http.StatusGatewayTimeout, slog.LevelInfo
+	case errors.Is(err, errTokenResponse):
+		status = http.StatusBadGateway
+	}
+	slog.Log(req.Context(), level, "Request blocked", "method", req.Method, "host", req.URL.Host, "status", status, "error", err)
+	// The VM gets the status only. The cause stays in the log on the host.
+	return goproxy.NewResponse(req, goproxy.ContentTypeText, status, "clavis: "+http.StatusText(status)+"\n")
 }

@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// The message is argument 1 of the script, so AppleScript never parses it.
+// script shows the dialog. The message is argument 1, so AppleScript never parses it.
 const script = `on run argv
 	display dialog (item 1 of argv) with title "Clavis" buttons {"` + labelDeny + `", "` + labelOnce + `", "` + labelSession + `"} default button "` + labelDeny + `" with icon caution giving up after ` + timeoutSeconds + `
 end run`

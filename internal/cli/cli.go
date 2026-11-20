@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,19 +24,18 @@ import (
 	"clavisd/internal/store"
 )
 
-// Associated data that ties each sealed blob in meta to its role.
 var (
-	aadDBEK  = []byte("dbek")
-	aadCAKey = []byte("ca-key")
+	aadDBEK  = []byte("dbek")   // associated data that marks a sealed blob as the DBEK
+	aadCAKey = []byte("ca-key") // associated data that marks a sealed blob as the CA key
 )
 
+// App runs the clavisd commands. Tests replace the terminal with their own functions.
 type App struct {
-	DBPath string
-	// Store is the open database. Every command except Init needs it.
-	Store      *store.Store
-	Passphrase func(label string) ([]byte, error)
-	ReadSecret func() ([]byte, error)
-	Out        io.Writer
+	DBPath     string                             // database file
+	Store      *store.Store                       // open database; every command except Init needs it
+	Passphrase func(label string) ([]byte, error) // asks for the passphrase
+	ReadSecret func() ([]byte, error)             // reads the secret to import
+	Out        io.Writer                          // where command output goes
 }
 
 // Default wires the App to the terminal. CLAVIS_DB overrides the database path.
@@ -51,6 +51,7 @@ func Default() (App, error) {
 	return App{DBPath: path, Passphrase: readTTY, ReadSecret: readSecret, Out: os.Stdout}, nil
 }
 
+// Init creates the database, with a new DBEK and a new interception CA.
 func (a App) Init(ctx context.Context, backend string) error {
 	if store.Backend(backend) != store.BackendPassphrase {
 		return fmt.Errorf("unknown backend %q (valid: %s)", backend, store.BackendPassphrase)
@@ -99,8 +100,21 @@ func (a App) Init(ctx context.Context, backend string) error {
 	return nil
 }
 
-// Import prints the stub to use in the VM in place of the secret.
+// Import stores a secret and prints the stub to use in the VM in its place.
 func (a App) Import(ctx context.Context, name string, hosts []string) error {
+	// The URL parser gives each host the form that the proxy compares requests with.
+	bound := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		host = strings.TrimSpace(host)
+		u, err := url.Parse("https://" + host)
+		if err != nil {
+			return fmt.Errorf("parse host %q: %w", host, err)
+		}
+		if u.Host == "" || u.Host != host {
+			return fmt.Errorf("host %q must be a host name, with an optional port", host)
+		}
+		bound = append(bound, store.HostOf(u))
+	}
 	_, dbek, err := a.unlock(ctx)
 	if err != nil {
 		return fmt.Errorf("unlock database: %w", err)
@@ -110,7 +124,7 @@ func (a App) Import(ctx context.Context, name string, hosts []string) error {
 		return fmt.Errorf("read secret: %w", err)
 	}
 	// A piped secret ends in a newline, which is not valid in a header.
-	stub, err := a.Store.AddSecret(ctx, dbek, name, hosts, bytes.TrimRight(value, "\r\n"))
+	stub, err := a.Store.AddSecret(ctx, dbek, store.KindStatic, name, bound, bytes.TrimRight(value, "\r\n"))
 	if err != nil {
 		return fmt.Errorf("add secret: %w", err)
 	}
@@ -127,11 +141,11 @@ func (a App) List(ctx context.Context) error {
 		return fmt.Errorf("list secrets: %w", err)
 	}
 	table := tabwriter.NewWriter(a.Out, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(table, "NAME\tCREATED (UTC)\tHOSTS\tSTUB"); err != nil {
+	if _, err := fmt.Fprintln(table, "NAME\tKIND\tCREATED (UTC)\tHOSTS\tSTUB"); err != nil {
 		return fmt.Errorf("print header: %w", err)
 	}
 	for _, sec := range secrets {
-		_, err := fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", sec.Name, sec.CreatedAt, strings.Join(sec.Hosts, ","), sec.Stub)
+		_, err := fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", sec.Name, sec.Kind, sec.CreatedAt, strings.Join(sec.Hosts, ","), sec.Stub)
 		if err != nil {
 			return fmt.Errorf("print secret: %w", err)
 		}
@@ -142,6 +156,7 @@ func (a App) List(ctx context.Context) error {
 	return nil
 }
 
+// Delete removes a secret. The stub in the VM stops working.
 func (a App) Delete(ctx context.Context, name string) error {
 	if err := a.Store.DeleteSecret(ctx, name); err != nil {
 		return fmt.Errorf("delete %s: %w", name, err)
@@ -161,6 +176,7 @@ func (a App) CA(ctx context.Context) error {
 	return nil
 }
 
+// Serve unlocks the database and runs the proxy until it fails.
 func (a App) Serve(ctx context.Context, listen string) error {
 	meta, dbek, err := a.unlock(ctx)
 	if err != nil {
@@ -187,6 +203,7 @@ func (a App) Serve(ctx context.Context, listen string) error {
 	return nil
 }
 
+// AuditVerify checks the audit chain and prints the entry count.
 func (a App) AuditVerify(ctx context.Context) error {
 	_, dbek, err := a.unlock(ctx)
 	if err != nil {
@@ -206,7 +223,7 @@ func (a App) AuditVerify(ctx context.Context) error {
 	return nil
 }
 
-// unlock unwraps the DBEK. The master key exists only inside this function.
+// unlock asks for the passphrase and unwraps the DBEK. The master key exists only inside this function.
 func (a App) unlock(ctx context.Context) (store.Meta, []byte, error) {
 	meta, err := a.Store.GetMeta(ctx)
 	if err != nil {
@@ -226,7 +243,7 @@ func (a App) unlock(ctx context.Context) (store.Meta, []byte, error) {
 	return meta, dbek, nil
 }
 
-// readTTY reads without echo from the terminal, so stdin stays free for a piped secret.
+// readTTY reads from the terminal without echo, so stdin stays free for a piped secret.
 func readTTY(label string) (_ []byte, err error) {
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
@@ -246,7 +263,7 @@ func readTTY(label string) (_ []byte, err error) {
 	return input, nil
 }
 
-// readSecret never takes the secret from an argument: arguments show in ps and shell history.
+// readSecret reads from stdin, never from an argument: arguments show in ps and in shell history.
 func readSecret() ([]byte, error) {
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		return readTTY("Secret: ")

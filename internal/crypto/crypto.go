@@ -22,10 +22,11 @@ import (
 )
 
 const (
-	KeySize = 32
-	MACSize = sha256.Size
+	KeySize = 32          // bytes in every key
+	MACSize = sha256.Size // bytes in one audit MAC
 )
 
+// RandomBytes returns n bytes from the random source of the operating system.
 func RandomBytes(n int) ([]byte, error) {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
@@ -34,7 +35,7 @@ func RandomBytes(n int) ([]byte, error) {
 	return b, nil
 }
 
-// DeriveKey uses Argon2id with the second recommended parameter set of RFC 9106.
+// DeriveKey turns a passphrase into a key with Argon2id. The parameters are the second set of RFC 9106.
 func DeriveKey(passphrase, salt []byte) []byte {
 	return argon2.IDKey(passphrase, salt, 3, 64*1024, 4, KeySize)
 }
@@ -48,8 +49,7 @@ func SubKey(key []byte, purpose string) ([]byte, error) {
 	return sub, nil
 }
 
-// Seal encrypts with AES-256-GCM. A ciphertext opens only with the same aad,
-// so a row that is edited or moved in the database fails to decrypt.
+// Seal encrypts with AES-256-GCM. The result opens only with the same aad, so an edited or moved row fails.
 func Seal(key, plaintext, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -62,6 +62,7 @@ func Seal(key, plaintext, aad []byte) ([]byte, error) {
 	return aead.Seal(nil, nil, plaintext, aad), nil
 }
 
+// Open decrypts what Seal made. It fails if the key, the ciphertext or the aad differ.
 func Open(key, ciphertext, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -78,8 +79,7 @@ func Open(key, ciphertext, aad []byte) ([]byte, error) {
 	return plaintext, nil
 }
 
-// ChainMAC covers the previous entry's MAC, so an edited, removed or reordered
-// entry breaks every MAC after it. prev must be MACSize bytes.
+// ChainMAC covers the MAC of the previous entry, so a changed, removed or moved entry breaks every later MAC.
 func ChainMAC(key, prev, entry []byte) []byte {
 	mac := hmac.New(sha256.New, key)
 	mac.Write(slices.Concat(prev, entry))

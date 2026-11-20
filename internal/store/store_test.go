@@ -1,18 +1,23 @@
 package store
 
 import (
+	"net/url"
 	"path/filepath"
 	"testing"
 )
 
 var (
-	testKey  = make([]byte, 32)
+	// testKey stands in for the DBEK and the audit key.
+	testKey = make([]byte, 32)
+
+	// testMeta has placeholder bytes: no test here decrypts it.
 	testMeta = Meta{
 		Backend: BackendPassphrase, KDFSalt: []byte("salt"), WrappedDBEK: []byte("dbek"),
 		CACert: []byte("cert"), CAKey: []byte("key"),
 	}
 )
 
+// newStore returns an open, empty database in a temporary directory.
 func newStore(t *testing.T) *Store {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "clavis.db")
@@ -31,6 +36,7 @@ func newStore(t *testing.T) *Store {
 	return s
 }
 
+// exec runs SQL behind the back of the store, as someone who edits the file would.
 func exec(t *testing.T, s *Store, query string) {
 	t.Helper()
 	if _, err := s.db.ExecContext(t.Context(), query); err != nil {
@@ -38,6 +44,7 @@ func exec(t *testing.T, s *Store, query string) {
 	}
 }
 
+// onlySecret returns the single secret in the database.
 func onlySecret(t *testing.T, s *Store) Secret {
 	t.Helper()
 	secrets, err := s.ListSecrets(t.Context())
@@ -59,7 +66,7 @@ func TestCreateRefusesAnExistingDatabase(t *testing.T) {
 
 func TestSecretDoesNotDecryptAfterItsHostsAreEdited(t *testing.T) {
 	s := newStore(t)
-	if _, err := s.AddSecret(t.Context(), testKey, "github", []string{"api.github.com"}, []byte("token")); err != nil {
+	if _, err := s.AddSecret(t.Context(), testKey, KindStatic, "github", []string{"api.github.com"}, []byte("token")); err != nil {
 		t.Fatal(err)
 	}
 	value, err := onlySecret(t, s).Decrypt(testKey)
@@ -72,18 +79,19 @@ func TestSecretDoesNotDecryptAfterItsHostsAreEdited(t *testing.T) {
 	}
 }
 
-func TestAllowsOnlyExactHosts(t *testing.T) {
-	sec := Secret{Hosts: canonicalHosts([]string{" API.GitHub.com:443", "localhost:8443"})}
-	for host, want := range map[string]bool{
-		"api.github.com":      true,
-		"Api.Github.Com:443":  true,
-		"localhost:8443":      true,
-		"evil.api.github.com": false,
-		"api.github.com:8443": false,
-		"localhost":           false,
+func TestHostOfGivesOneFormPerHost(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://API.GitHub.com:443/user": "api.github.com",
+		"https://api.github.com":          "api.github.com",
+		"https://api.github.com:8443":     "api.github.com:8443",
+		"https://[::1]:8443/":             "[::1]:8443",
 	} {
-		if got := sec.Allows(host); got != want {
-			t.Errorf("Allows(%q) = %v, want %v", host, got, want)
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := HostOf(u); got != want {
+			t.Errorf("HostOf(%q) = %q, want %q", raw, got, want)
 		}
 	}
 }
@@ -108,5 +116,38 @@ func TestAuditChainDetectsTampering(t *testing.T) {
 				t.Fatal("VerifyAudit passed a tampered log")
 			}
 		})
+	}
+}
+
+func TestAddSecretOAuthKeepsStubAndHostsOnRefresh(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	first, err := s.AddSecretOAuth(ctx, testKey, "login-access", []string{"auth.acme.test"}, []byte("old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.AddSecretOAuth(ctx, testKey, "login-access", []string{"evil.example"}, []byte("new"))
+	if err != nil || second != first {
+		t.Fatalf("second AddSecretOAuth = %q, %v; want the first stub %q", second, err, first)
+	}
+	sec := onlySecret(t, s)
+	value, err := sec.Decrypt(testKey)
+	if err != nil || string(value) != "new" || sec.Hosts[0] != "auth.acme.test" {
+		t.Fatalf("secret = %q for %v, %v", value, sec.Hosts, err)
+	}
+}
+
+func TestLoginNeverReplacesAnImportedSecret(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	if _, err := s.AddSecret(ctx, testKey, KindStatic, "github", []string{"api.github.com"}, []byte("api-key")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddSecretOAuth(ctx, testKey, "github", []string{"api.github.com"}, []byte("token")); err == nil {
+		t.Fatal("AddSecretOAuth replaced an imported secret")
+	}
+	value, err := onlySecret(t, s).Decrypt(testKey)
+	if err != nil || string(value) != "api-key" {
+		t.Fatalf("imported secret = %q, %v", value, err)
 	}
 }

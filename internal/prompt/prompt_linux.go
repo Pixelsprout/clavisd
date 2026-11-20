@@ -8,11 +8,10 @@ import (
 	"strings"
 )
 
-// zenity exit codes.
 const (
-	exitOK      = 0
-	exitOther   = 1 // Deny, the extra button, or a closed window
-	exitTimeout = 5
+	exitOK      = 0 // zenity exit code: the OK button
+	exitOther   = 1 // zenity exit code: Deny, the extra button, or a closed window
+	exitTimeout = 5 // zenity exit code: nobody answered
 )
 
 // Ask shows a GNOME dialog. The client's ctx closes it if the client gives up first.

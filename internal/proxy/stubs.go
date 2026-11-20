@@ -3,15 +3,14 @@ package proxy
 import (
 	"encoding/base64"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
 	"clavisd/internal/store"
 )
 
-// A stub is honoured in three places: header values, Basic credentials and the
-// query string. Bodies are never read.
-
+// findStubs returns the stubs in the header values, Basic credentials and query string of req.
 func findStubs(req *http.Request) []string {
 	var stubs []string
 	for _, values := range req.Header {
@@ -27,18 +26,19 @@ func findStubs(req *http.Request) []string {
 	return slices.Compact(stubs)
 }
 
-func replaceStub(req *http.Request, stub, secret string) {
+// fillStub swaps stub for value in every place that findStubs searches.
+func fillStub(req *http.Request, stub, value string) {
 	for _, values := range req.Header {
-		for i, value := range values {
-			if credentials, ok := decodeBasic(value); ok {
-				credentials = strings.ReplaceAll(credentials, stub, secret)
+		for i, headerValue := range values {
+			if credentials, ok := decodeBasic(headerValue); ok {
+				credentials = strings.ReplaceAll(credentials, stub, value)
 				values[i] = "Basic " + base64.StdEncoding.EncodeToString([]byte(credentials))
 				continue
 			}
-			values[i] = strings.ReplaceAll(value, stub, secret)
+			values[i] = strings.ReplaceAll(headerValue, stub, value)
 		}
 	}
-	req.URL.RawQuery = strings.ReplaceAll(req.URL.RawQuery, stub, secret)
+	req.URL.RawQuery = strings.ReplaceAll(req.URL.RawQuery, stub, url.QueryEscape(value))
 }
 
 // decodeBasic returns the "user:password" of a Basic credential.
@@ -49,7 +49,7 @@ func decodeBasic(header string) (string, bool) {
 	}
 	credentials, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
-		return "", false
+		return "", false // not base64, so not a Basic credential
 	}
 	return string(credentials), true
 }
