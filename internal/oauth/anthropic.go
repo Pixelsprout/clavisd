@@ -10,5 +10,8 @@ var Anthropic = Provider{
 		"user:profile", "user:inference", "user:sessions:claude_code", "user:mcp_servers", "user:file_upload", "user:plugins",
 	},
 	Hosts: []string{"api.anthropic.com", "mcp-proxy.anthropic.com"},
-	Setup: "export CLAUDE_CODE_OAUTH_TOKEN=%s",
+	// Claude Code takes the stub from its environment.
+	Setup: func(stub string, _ Login) (string, error) {
+		return "export CLAUDE_CODE_OAUTH_TOKEN=" + stub, nil
+	},
 }

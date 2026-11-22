@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -26,19 +27,25 @@ func findStubs(req *http.Request) []string {
 	return slices.Compact(stubs)
 }
 
-// fillStub swaps stub for value in every place that findStubs searches.
-func fillStub(req *http.Request, stub, value string) {
+// fillStub swaps the stub of sec for value in every place that findStubs searches.
+func fillStub(req *http.Request, sec store.Secret, value string) {
+	placeholder := regexp.QuoteMeta(sec.Stub)
+	if sec.Kind == store.KindOAuth {
+		// A tool may hold a login as a JWT with the stub as its signature. The whole JWT is replaced then.
+		placeholder = `(?:[\w-]+\.[\w-]+\.)?` + placeholder
+	}
+	pattern := regexp.MustCompile(placeholder)
 	for _, values := range req.Header {
 		for i, headerValue := range values {
 			if credentials, ok := decodeBasic(headerValue); ok {
-				credentials = strings.ReplaceAll(credentials, stub, value)
+				credentials = pattern.ReplaceAllLiteralString(credentials, value)
 				values[i] = "Basic " + base64.StdEncoding.EncodeToString([]byte(credentials))
 				continue
 			}
-			values[i] = strings.ReplaceAll(headerValue, stub, value)
+			values[i] = pattern.ReplaceAllLiteralString(headerValue, value)
 		}
 	}
-	req.URL.RawQuery = strings.ReplaceAll(req.URL.RawQuery, stub, url.QueryEscape(value))
+	req.URL.RawQuery = pattern.ReplaceAllLiteralString(req.URL.RawQuery, url.QueryEscape(value))
 }
 
 // decodeBasic returns the "user:password" of a Basic credential.

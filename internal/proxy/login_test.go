@@ -1,10 +1,13 @@
 package proxy
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -68,8 +71,69 @@ func TestExpiredLoginIsRefreshedOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	login, err := f.proxy.readLogin(sec)
+	login, err := f.proxy.decryptLogin(sec)
 	if err != nil || login.RefreshToken != "refresh-1" || time.Until(login.ExpiresAt) < 50*time.Minute {
 		t.Fatalf("stored login has refresh token %q and expiry %v, %v", login.RefreshToken, login.ExpiresAt, err)
+	}
+}
+
+func TestToolRefreshIsAnsweredOnTheHost(t *testing.T) {
+	f := newFixture(t, prompt.AllowOnce)
+	ctx := t.Context()
+
+	// The bound server is the API of the provider and also its token URL.
+	host := f.bound.Listener.Addr().String()
+	acme := oauth.Provider{TokenURL: f.bound.URL + "/oauth/token", Hosts: []string{host}}
+	f.proxy.Providers = map[string]oauth.Provider{"acme": acme}
+	encode := base64.RawURLEncoding.EncodeToString
+	accessClaims := encode([]byte(`{"alg":"RS256"}`)) + "." + encode([]byte(`{"sub":"user"}`))
+	idClaims := encode([]byte(`{"alg":"RS256"}`)) + "." + encode([]byte(`{"email":"user@acme.test"}`))
+	realAccess := accessClaims + ".real-signature"
+	login, err := json.Marshal(oauth.Login{
+		AccessToken: realAccess, RefreshToken: "real-refresh", IDToken: idClaims + ".real-id-signature", ExpiresAt: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub, err := f.proxy.Store.AddSecretOAuth(ctx, f.proxy.DBEK, "acme", acme.Hosts, login)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The tool in the VM refreshes with the stub, which is all it holds.
+	body := strings.NewReader(`{"grant_type":"refresh_token","refresh_token":"` + stub + `"}`)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, acme.TokenURL, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := f.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var masked oauth.Login
+	if err := json.Unmarshal(answer, &masked); err != nil {
+		t.Fatalf("answer %q: %v", answer, err)
+	}
+	if strings.Contains(string(answer), "real-") || len(f.bound.received()) != 0 {
+		t.Fatalf("answer = %s, and the provider received %q", answer, f.bound.received())
+	}
+	if masked.AccessToken != accessClaims+"."+stub || masked.RefreshToken != stub || masked.IDToken != idClaims+".removed" {
+		t.Fatalf("masked login = %+v", masked)
+	}
+
+	// The API gets the whole real token in place of the masked one.
+	f.stub = masked.AccessToken
+	if status := f.get(t, f.bound.URL, false); status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	if got := f.bound.received(); len(got) != 1 || got[0] != "Bearer "+realAccess {
+		t.Fatalf("API received %q", got)
 	}
 }

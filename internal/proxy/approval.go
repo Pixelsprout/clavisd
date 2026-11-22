@@ -51,8 +51,8 @@ func (p *Proxy) ask(req *http.Request, question string) prompt.Decision {
 	return decision
 }
 
-// record writes a decision to the audit log. It returns an error unless the decision allows the request.
-func (p *Proxy) record(req *http.Request, secret string, decision prompt.Decision) error {
+// auditDecision writes a decision to the audit log. It returns an error unless the decision allows the request.
+func (p *Proxy) auditDecision(req *http.Request, secret string, decision prompt.Decision) error {
 	slog.Info("Decision", "secret", secret, "method", req.Method, "host", store.HostOf(req.URL), "decision", decision)
 	// No audit entry, no secret.
 	err := p.Store.AppendAudit(req.Context(), p.AuditKey, store.AuditEntry{

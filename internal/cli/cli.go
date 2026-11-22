@@ -187,12 +187,15 @@ func (a App) Login(ctx context.Context, name string) error {
 	if _, err := fmt.Fprintf(a.Out, "Open this page and approve the login:\n\n%s\n\n", loginURL); err != nil {
 		return fmt.Errorf("print login URL: %w", err)
 	}
-	pasted, err := a.AskHidden("Paste the code from the page: ")
+	pasted, err := a.AskHidden("Paste the code from the page, or the address of the page if it does not load: ")
 	if err != nil {
 		return fmt.Errorf("read code: %w", err)
 	}
-	// The page shows the code as "code#state".
+	// A page shows the code as "code#state". A redirect to this machine has both in its address.
 	code, pastedState, hasState := strings.Cut(strings.TrimSpace(string(pasted)), "#")
+	if redirect, err := url.Parse(code); err == nil && redirect.Query().Has("code") {
+		code, pastedState, hasState = redirect.Query().Get("code"), redirect.Query().Get("state"), true
+	}
 	if hasState && pastedState != state {
 		return errors.New("the code is from another login attempt")
 	}
@@ -208,8 +211,12 @@ func (a App) Login(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("store login: %w", err)
 	}
-	if _, err := fmt.Fprintf(a.Out, "Logged in. Run this in the VM:\n\n"+provider.Setup+"\n", stub); err != nil {
-		return fmt.Errorf("print stub: %w", err)
+	setup, err := provider.Setup(stub, login)
+	if err != nil {
+		return fmt.Errorf("prepare VM setup: %w", err)
+	}
+	if _, err := fmt.Fprintf(a.Out, "Logged in. Run this in the VM:\n\n%s\n", setup); err != nil {
+		return fmt.Errorf("print VM setup: %w", err)
 	}
 	return nil
 }

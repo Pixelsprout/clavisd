@@ -212,7 +212,8 @@ func TestOpenDialogDoesNotBlockGrantedSecret(t *testing.T) {
 	other.stub = stub
 
 	// The dialog for the second secret stays open until the test answers it.
-	opened, answer := make(chan struct{}), make(chan struct{})
+	opened := make(chan struct{})
+	answer := make(chan struct{})
 	f.proxy.Ask = func(context.Context, prompt.Request) (prompt.Decision, error) {
 		close(opened)
 		<-answer

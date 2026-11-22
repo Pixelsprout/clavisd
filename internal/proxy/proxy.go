@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/elazarl/goproxy"
 
@@ -56,8 +55,15 @@ func (p *Proxy) Handler() http.Handler {
 		return mitm, host
 	})
 	gp.OnRequest().DoFunc(func(req *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
+		answer, err := p.interceptTokenRefresh(req)
+		if err != nil {
+			return req, blockedResponse(req, err)
+		}
+		if answer != nil {
+			return req, answer
+		}
 		if err := p.handleRequest(req); err != nil {
-			return req, refuse(req, err)
+			return req, blockedResponse(req, err)
 		}
 		return req, nil
 	})
@@ -84,7 +90,8 @@ func (p *Proxy) handleRequest(req *http.Request) error {
 			logger.Warn("Stub sent to unbound host, left unfilled", "secret", sec.Name)
 			continue
 		}
-		if err := p.record(req, sec.Name, p.approve(req, sec)); err != nil {
+		decision := p.approve(req, sec)
+		if err := p.auditDecision(req, sec.Name, decision); err != nil {
 			return fmt.Errorf("approve secret %s: %w", sec.Name, err)
 		}
 		approved = append(approved, sec)
@@ -92,17 +99,17 @@ func (p *Proxy) handleRequest(req *http.Request) error {
 
 	// Nothing is decrypted or filled before every approval, so no dialog or audit entry can show a secret.
 	for _, sec := range approved {
-		value, err := p.reveal(req.Context(), sec)
+		value, err := p.getSecretValue(req.Context(), sec)
 		if err != nil {
 			return fmt.Errorf("fill stub: %w", err)
 		}
-		fillStub(req, sec.Stub, value)
+		fillStub(req, sec, value)
 	}
 	return nil
 }
 
-// reveal returns what goes in place of a stub: the value of a static secret, or the access token of a login.
-func (p *Proxy) reveal(ctx context.Context, sec store.Secret) (string, error) {
+// getSecretValue returns what goes in place of a stub: the value of a static secret, or the access token of a login.
+func (p *Proxy) getSecretValue(ctx context.Context, sec store.Secret) (string, error) {
 	if sec.Kind != store.KindOAuth {
 		value, err := sec.Decrypt(p.DBEK)
 		if err != nil {
@@ -110,21 +117,17 @@ func (p *Proxy) reveal(ctx context.Context, sec store.Secret) (string, error) {
 		}
 		return string(value), nil
 	}
-	login, err := p.readLogin(sec)
+	login, err := p.getValidLogin(ctx, sec)
 	if err != nil {
-		return "", fmt.Errorf("read login: %w", err)
-	}
-	if time.Until(login.ExpiresAt) < refreshMargin {
-		if login, err = p.refreshLogin(ctx, sec.Name); err != nil {
-			return "", fmt.Errorf("refresh login %s: %w", sec.Name, err)
-		}
+		return "", fmt.Errorf("read login %s: %w", sec.Name, err)
 	}
 	return login.AccessToken, nil
 }
 
-// refuse logs why a request is blocked and returns the response that the VM gets in its place.
-func refuse(req *http.Request, err error) *http.Response {
-	status, level := http.StatusInternalServerError, slog.LevelError
+// blockedResponse logs why a request is blocked and returns the response that the VM gets in its place.
+func blockedResponse(req *http.Request, err error) *http.Response {
+	status := http.StatusInternalServerError
+	level := slog.LevelError
 	switch {
 	case errors.Is(err, errDenied):
 		status, level = http.StatusForbidden, slog.LevelInfo
