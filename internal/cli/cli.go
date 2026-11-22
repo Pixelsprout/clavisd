@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -37,12 +38,12 @@ var (
 
 // App runs the clavisd commands. Tests replace the terminal with their own functions.
 type App struct {
-	DBPath     string                             // database file
-	Store      *store.Store                       // open database; every command except Init needs it
-	Providers  map[string]oauth.Provider          // OAuth providers of the login command, by name
-	AskHidden  func(label string) ([]byte, error) // asks on the terminal, without echo
-	ReadSecret func() ([]byte, error)             // reads the secret to import
-	Out        io.Writer                          // where command output goes
+	DBPath     string                                            // database file
+	Store      *store.Store                                      // open database; every command except Init needs it
+	Providers  map[string]oauth.Provider                         // OAuth providers of the login command, by name
+	Ask        func(label string, isHidden bool) ([]byte, error) // asks on the terminal; a hidden answer is not shown
+	ReadSecret func() ([]byte, error)                            // reads the secret to import
+	Out        io.Writer                                         // where command output goes
 }
 
 // Default wires the App to the terminal. CLAVIS_DB overrides the database path.
@@ -55,7 +56,7 @@ func Default() (App, error) {
 		}
 		path = filepath.Join(dir, "clavisd", "clavis.db")
 	}
-	return App{DBPath: path, Providers: oauth.Providers, AskHidden: readTTY, ReadSecret: readSecret, Out: os.Stdout}, nil
+	return App{DBPath: path, Providers: oauth.Providers, Ask: readTTY, ReadSecret: readSecret, Out: os.Stdout}, nil
 }
 
 // Init creates the database, with a new DBEK and a new interception CA.
@@ -67,11 +68,11 @@ func (a App) Init(ctx context.Context, backend string) error {
 	if _, err := os.Stat(a.DBPath); err == nil {
 		return fmt.Errorf("database %s already exists", a.DBPath)
 	}
-	passphrase, err := a.AskHidden("New passphrase: ")
+	passphrase, err := a.Ask("New passphrase: ", true)
 	if err != nil {
 		return fmt.Errorf("read passphrase: %w", err)
 	}
-	repeat, err := a.AskHidden("Repeat passphrase: ")
+	repeat, err := a.Ask("Repeat passphrase: ", true)
 	if err != nil {
 		return fmt.Errorf("read passphrase: %w", err)
 	}
@@ -188,7 +189,8 @@ func (a App) Login(ctx context.Context, name string) error {
 	if _, err := fmt.Fprintf(a.Out, "Open this page and approve the login:\n\n%s\n\n", loginURL); err != nil {
 		return fmt.Errorf("print login URL: %w", err)
 	}
-	answer, err := a.AskHidden("Paste the code from the page, or the address of the page if it does not load: ")
+	// The code is shown: it works once, and only together with the verifier, which never leaves this process.
+	answer, err := a.Ask("Paste the code from the page, or the address of the page if it does not load: ", false)
 	if err != nil {
 		return fmt.Errorf("read code: %w", err)
 	}
@@ -308,7 +310,7 @@ func (a App) unlock(ctx context.Context) (store.Meta, []byte, error) {
 	if meta.Backend != store.BackendPassphrase {
 		return store.Meta{}, nil, fmt.Errorf("unknown backend %q", meta.Backend)
 	}
-	passphrase, err := a.AskHidden("Passphrase: ")
+	passphrase, err := a.Ask("Passphrase: ", true)
 	if err != nil {
 		return store.Meta{}, nil, fmt.Errorf("read passphrase: %w", err)
 	}
@@ -319,8 +321,8 @@ func (a App) unlock(ctx context.Context) (store.Meta, []byte, error) {
 	return meta, dbek, nil
 }
 
-// readTTY reads from the terminal without echo, so stdin stays free for a piped secret.
-func readTTY(label string) (_ []byte, err error) {
+// readTTY reads one line from the terminal, so stdin stays free for a piped secret. A hidden line is not shown.
+func readTTY(label string, isHidden bool) (_ []byte, err error) {
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open terminal: %w", err)
@@ -328,6 +330,13 @@ func readTTY(label string) (_ []byte, err error) {
 	defer func() { err = errors.Join(err, tty.Close()) }()
 	if _, err := fmt.Fprint(tty, label); err != nil {
 		return nil, fmt.Errorf("write prompt: %w", err)
+	}
+	if !isHidden {
+		line, err := bufio.NewReader(tty).ReadBytes('\n')
+		if err != nil {
+			return nil, fmt.Errorf("read terminal: %w", err)
+		}
+		return line, nil
 	}
 	input, err := term.ReadPassword(int(tty.Fd()))
 	if err != nil {
@@ -342,7 +351,7 @@ func readTTY(label string) (_ []byte, err error) {
 // readSecret reads from stdin, never from an argument: arguments show in ps and in shell history.
 func readSecret() ([]byte, error) {
 	if term.IsTerminal(int(os.Stdin.Fd())) {
-		return readTTY("Secret: ")
+		return readTTY("Secret: ", true)
 	}
 	value, err := io.ReadAll(os.Stdin)
 	if err != nil {

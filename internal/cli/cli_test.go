@@ -23,7 +23,7 @@ func TestSecretLifecycle(t *testing.T) {
 	var out bytes.Buffer
 	app := App{
 		DBPath:     filepath.Join(t.TempDir(), "clavis.db"),
-		AskHidden:  func(string) ([]byte, error) { return []byte(passphrase), nil },
+		Ask:        func(string, bool) ([]byte, error) { return []byte(passphrase), nil },
 		ReadSecret: func() ([]byte, error) { return []byte("token\n"), nil },
 		Out:        &out,
 	}
@@ -90,9 +90,12 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 		DBPath:    filepath.Join(t.TempDir(), "clavis.db"),
 		Providers: map[string]oauth.Provider{"acme": acme},
 		Out:       &out,
-		AskHidden: func(label string) ([]byte, error) {
+		Ask: func(label string, isHidden bool) ([]byte, error) {
 			if !strings.HasPrefix(label, "Paste") {
 				return []byte("correct horse"), nil
+			}
+			if isHidden {
+				t.Error("the pasted code is hidden, so the user cannot see that the paste worked")
 			}
 			// The user opens the printed page, approves, and pastes the code that the page shows.
 			var err error
