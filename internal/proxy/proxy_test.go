@@ -261,7 +261,7 @@ func TestFilledSecretIsNeverShownOrStored(t *testing.T) {
 	if got := f.bound.received(); len(got) != 1 || got[0] != "Bearer other-token" {
 		t.Fatalf("upstream received %q", got)
 	}
-	// Both dialogs show the query as the VM sent it, with the stub.
+	// Both dialogs show the query as the client sent it, with the stub.
 	if dialogs := fmt.Sprint(shown); len(shown) != 2 || strings.Contains(dialogs, realToken) || shown[1].Path != "/?key="+inQuery {
 		t.Fatalf("dialogs showed %s", dialogs)
 	}

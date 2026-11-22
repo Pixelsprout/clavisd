@@ -47,7 +47,7 @@ func TestCodexLoginFileHoldsNoWorkingToken(t *testing.T) {
 		RefreshToken: "real-refresh",
 		IDToken:      testJWT(`{"https://api.openai.com/auth":{"chatgpt_account_id":"account-1"}}`, "id-signature"),
 	}
-	file, err := OpenAI.VMSetup("clavis_stub_openai_0123456789abcdef", login)
+	file, err := OpenAI.Setup("clavis_stub_openai_0123456789abcdef", login)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,11 +67,11 @@ func TestCodexLoginFileHoldsNoWorkingToken(t *testing.T) {
 func TestOnlyAJWTKeepsReadableParts(t *testing.T) {
 	const stub = "clavis_stub_acme_0123456789abcdef"
 	jwt := testJWT(`{"sub":"user"}`, "signature")
-	masked := Login{AccessToken: "opaque.with.dots", IDToken: jwt}.MaskForVM(stub)
-	if masked.AccessToken != stub {
-		t.Errorf("an opaque token was masked as %q, want the stub alone", masked.AccessToken)
+	stubbed := Login{AccessToken: "opaque.with.dots", IDToken: jwt}.StubTokens(stub)
+	if stubbed.AccessToken != stub {
+		t.Errorf("an opaque token became %q, want the stub alone", stubbed.AccessToken)
 	}
-	if want := jwt[:strings.LastIndex(jwt, ".")] + ".removed"; masked.IDToken != want {
-		t.Errorf("a JWT was masked as %q, want %q", masked.IDToken, want)
+	if want := jwt[:strings.LastIndex(jwt, ".")] + ".removed"; stubbed.IDToken != want {
+		t.Errorf("a JWT became %q, want %q", stubbed.IDToken, want)
 	}
 }

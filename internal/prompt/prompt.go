@@ -27,7 +27,7 @@ type Request struct {
 	Path     string // path and query of the request
 }
 
-// message is given to the dialog tool as plain data, never as script or markup: the VM controls the URL.
+// message is given to the dialog tool as plain data, never as script or markup: the client controls the URL.
 func (r Request) message() string {
 	// A long path must not push the host line out of view.
 	return fmt.Sprintf("%s\n\nHost: %s\n%s %.200s", r.Question, r.Host, r.Method, r.Path)

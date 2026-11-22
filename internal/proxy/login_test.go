@@ -77,7 +77,7 @@ func TestExpiredLoginIsRefreshedOnce(t *testing.T) {
 	}
 }
 
-func TestToolRefreshIsAnsweredOnTheHost(t *testing.T) {
+func TestTokenRefreshIsIntercepted(t *testing.T) {
 	f := newFixture(t, prompt.AllowOnce)
 	ctx := t.Context()
 
@@ -100,7 +100,7 @@ func TestToolRefreshIsAnsweredOnTheHost(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The tool in the VM refreshes with the stub, which is all it holds.
+	// The tool refreshes with the stub, which is all it holds.
 	body := strings.NewReader(`{"grant_type":"refresh_token","refresh_token":"` + stub + `"}`)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, acme.TokenURL, body)
 	if err != nil {
@@ -117,19 +117,19 @@ func TestToolRefreshIsAnsweredOnTheHost(t *testing.T) {
 	if err := resp.Body.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var masked oauth.Login
-	if err := json.Unmarshal(answer, &masked); err != nil {
+	var stubbed oauth.Login
+	if err := json.Unmarshal(answer, &stubbed); err != nil {
 		t.Fatalf("answer %q: %v", answer, err)
 	}
 	if strings.Contains(string(answer), "real-") || len(f.bound.received()) != 0 {
 		t.Fatalf("answer = %s, and the provider received %q", answer, f.bound.received())
 	}
-	if masked.AccessToken != accessClaims+"."+stub || masked.RefreshToken != stub || masked.IDToken != idClaims+".removed" {
-		t.Fatalf("masked login = %+v", masked)
+	if stubbed.AccessToken != accessClaims+"."+stub || stubbed.RefreshToken != stub || stubbed.IDToken != idClaims+".removed" {
+		t.Fatalf("stub tokens = %+v", stubbed)
 	}
 
-	// The API gets the whole real token in place of the masked one.
-	f.stub = masked.AccessToken
+	// The API gets the whole real token in place of the stub token.
+	f.stub = stubbed.AccessToken
 	if status := f.get(t, f.bound.URL, false); status != http.StatusOK {
 		t.Fatalf("status = %d", status)
 	}

@@ -22,7 +22,7 @@ const (
 	maxRefreshBody = 64 << 10        // far above the size of a real token request
 )
 
-// interceptTokenRefresh replies to a token refresh from the VM with stub tokens, so the refresh never reaches the provider.
+// interceptTokenRefresh replies to a token refresh from a client with stub tokens, so the refresh never reaches the provider.
 // It returns nil if req is not a token refresh.
 func (p *Proxy) interceptTokenRefresh(req *http.Request) (*http.Response, error) {
 	// The size is checked before the body is read, so a long body is never read.
@@ -55,11 +55,11 @@ func (p *Proxy) interceptTokenRefresh(req *http.Request) (*http.Response, error)
 		if err != nil {
 			return nil, fmt.Errorf("read login %s: %w", name, err)
 		}
-		answer, err := json.Marshal(login.MaskForVM(sec.Stub))
+		answer, err := json.Marshal(login.StubTokens(sec.Stub))
 		if err != nil {
-			return nil, fmt.Errorf("encode masked login: %w", err)
+			return nil, fmt.Errorf("encode stub tokens: %w", err)
 		}
-		slog.Info("Refresh request of the VM answered on the host", "login", name)
+		slog.Info("Token refresh intercepted", "login", name)
 		return goproxy.NewResponse(req, "application/json", http.StatusOK, string(answer)), nil
 	}
 	return nil, nil
@@ -114,7 +114,7 @@ func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, err
 		return oauth.Login{}, errors.New("no provider has this name")
 	}
 
-	// A VM that hangs up must not lose a refresh token that the provider has already replaced.
+	// A client that hangs up must not lose a refresh token that the provider has already replaced.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	client := http.DefaultClient

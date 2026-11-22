@@ -86,7 +86,7 @@ func ChainMAC(key, prev, entry []byte) []byte {
 	return mac.Sum(nil)
 }
 
-// GenerateCA makes the CA that signs intercepted connections. Only the VM must trust it.
+// GenerateCA makes the CA that signs intercepted connections. Only clients of the proxy must trust it.
 func GenerateCA() (certPEM, keyPEM []byte, err error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

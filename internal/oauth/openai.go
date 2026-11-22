@@ -16,7 +16,7 @@ var OpenAI = Provider{
 	Scopes:         []string{"openid", "profile", "email", "offline_access", "api.connectors.read", "api.connectors.invoke"},
 	Hosts:          []string{"chatgpt.com", "api.openai.com"},
 	IsFormExchange: true,
-	VMSetup:        codexLoginFile,
+	Setup:          codexLoginFile,
 }
 
 // codexLoginFile returns the command that writes the login file of Codex. Codex reads the claims of its tokens from it.
@@ -32,14 +32,14 @@ func codexLoginFile(stub string, login Login) (string, error) {
 	if claims.Auth.AccountID == "" {
 		return "", errors.New("the ID token names no ChatGPT account")
 	}
-	masked := login.MaskForVM(stub)
+	stubbed := login.StubTokens(stub)
 	file, err := json.MarshalIndent(map[string]any{
 		"auth_mode":      "chatgpt",
 		"OPENAI_API_KEY": nil,
 		"tokens": map[string]string{
-			"id_token":      masked.IDToken,
-			"access_token":  masked.AccessToken,
-			"refresh_token": masked.RefreshToken,
+			"id_token":      stubbed.IDToken,
+			"access_token":  stubbed.AccessToken,
+			"refresh_token": stubbed.RefreshToken,
 			"account_id":    claims.Auth.AccountID,
 		},
 		// A recent time stops Codex from a refresh at its first start.

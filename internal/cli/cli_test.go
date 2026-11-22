@@ -81,8 +81,8 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 	acme := oauth.Provider{
 		ClientID: "client", AuthorizeURL: "https://auth.acme.test/authorize?code=true", TokenURL: provider.URL,
 		RedirectURL: "https://auth.acme.test/callback", Scopes: []string{"read", "write"},
-		Hosts:   []string{"api.acme.test"},
-		VMSetup: func(stub string, _ oauth.Login) (string, error) { return "export ACME_TOKEN=" + stub, nil },
+		Hosts: []string{"api.acme.test"},
+		Setup: func(stub string, _ oauth.Login) (string, error) { return "export ACME_TOKEN=" + stub, nil },
 	}
 
 	var loginURL *url.URL

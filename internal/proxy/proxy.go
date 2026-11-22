@@ -1,4 +1,4 @@
-// Package proxy intercepts HTTPS from the VM and swaps secret stubs for real secrets.
+// Package proxy intercepts HTTPS from its clients and swaps secret stubs for real secrets.
 package proxy
 
 import (
@@ -31,7 +31,7 @@ type Proxy struct {
 	Store     *store.Store                                                   // secrets and the audit log
 	DBEK      []byte                                                         // decrypts secrets
 	AuditKey  []byte                                                         // authenticates audit entries
-	CA        tls.Certificate                                                // signs the certificates that the VM sees
+	CA        tls.Certificate                                                // signs the certificates that clients see
 	Ask       func(context.Context, prompt.Request) (prompt.Decision, error) // shows the approval dialog
 	Transport *http.Transport                                                // reaches the real servers; nil uses the host's root CAs
 	Providers map[string]oauth.Provider                                      // where to refresh each login, by secret name
@@ -41,7 +41,7 @@ type Proxy struct {
 	refresh sync.Mutex // one token refresh at a time
 }
 
-// Handler returns the HTTP proxy that the VM connects to.
+// Handler returns the HTTP proxy that clients connect to.
 func (p *Proxy) Handler() http.Handler {
 	gp := goproxy.NewProxyHttpServer()
 	gp.Tr = p.Transport
@@ -124,7 +124,7 @@ func (p *Proxy) getSecretValue(ctx context.Context, sec store.Secret) (string, e
 	return login.AccessToken, nil
 }
 
-// blockedResponse logs why a request is blocked and returns the response that the VM gets in its place.
+// blockedResponse logs why a request is blocked and returns the response that the client gets in its place.
 func blockedResponse(req *http.Request, err error) *http.Response {
 	status := http.StatusInternalServerError
 	level := slog.LevelError
@@ -135,6 +135,6 @@ func blockedResponse(req *http.Request, err error) *http.Response {
 		status, level = http.StatusGatewayTimeout, slog.LevelInfo
 	}
 	slog.Log(req.Context(), level, "Request blocked", "method", req.Method, "host", req.URL.Host, "status", status, "error", err)
-	// The VM gets the status only. The cause stays in the log on the host.
+	// The client gets the status only. The cause stays in the log.
 	return goproxy.NewResponse(req, goproxy.ContentTypeText, status, "clavis: "+http.StatusText(status)+"\n")
 }

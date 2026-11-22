@@ -82,7 +82,7 @@ type Meta struct {
 // Secret is one stored credential. Its value stays sealed until Decrypt.
 type Secret struct {
 	Name      string   // unique name
-	Stub      string   // what the VM holds in place of the value
+	Stub      string   // what a client holds in place of the value
 	Hosts     []string // where the value may be sent: hosts, or the token URL of a refresh token
 	CreatedAt string   // UTC, set by SQLite
 	Kind      Kind     // imported secret or OAuth token
@@ -215,7 +215,7 @@ func (s *Store) AddSecretOAuth(ctx context.Context, dbek []byte, name string, ho
 	if sec.Kind != KindOAuth {
 		return "", fmt.Errorf("the name %q belongs to a %s secret, which a login must not replace", name, sec.Kind)
 	}
-	// The stub stays, so what the VM holds keeps working after a refresh or a new login.
+	// The stub stays, so what a client holds keeps working after a refresh or a new login.
 	sec.Hosts = hosts
 	sealed, err := sec.seal(dbek, value)
 	if err != nil {

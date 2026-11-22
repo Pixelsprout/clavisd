@@ -1,4 +1,4 @@
-// Package oauth logs in to a provider on the host and keeps that login fresh. The VM never holds a real token.
+// Package oauth logs in to a provider and keeps that login fresh. A client never holds a real token.
 package oauth
 
 import (
@@ -28,7 +28,7 @@ type Provider struct {
 	Scopes         []string                                       // what the login may do
 	Hosts          []string                                       // API hosts that receive the access token
 	IsFormExchange bool                                           // the code exchange is a form; a refresh is always JSON
-	VMSetup        func(stub string, login Login) (string, error) // returns what to run in the VM
+	Setup          func(stub string, login Login) (string, error) // returns the commands that give the stub to the tool
 }
 
 // Login is what a provider returns. Clavis stores it sealed, as the value of one secret.
@@ -39,17 +39,17 @@ type Login struct {
 	ExpiresAt    time.Time `json:"expires_at"`         // when the access token stops working
 }
 
-// MaskForVM returns the login as the VM may hold it. A JWT keeps its claims, but no token works without the proxy.
-func (l Login) MaskForVM(stub string) Login {
-	// A token that is not a JWT is secret as a whole, so the VM gets the stub alone.
-	masked := Login{AccessToken: stub, RefreshToken: stub, ExpiresAt: l.ExpiresAt}
+// StubTokens returns the login with the stub in place of every real token. A JWT keeps its claims, so a client can read them.
+func (l Login) StubTokens(stub string) Login {
+	// A token that is not a JWT is secret as a whole, so the stub replaces all of it.
+	stubbed := Login{AccessToken: stub, RefreshToken: stub, ExpiresAt: l.ExpiresAt}
 	if readable, isJWT := trimSignature(l.AccessToken); isJWT {
-		masked.AccessToken = readable + "." + stub
+		stubbed.AccessToken = readable + "." + stub
 	}
 	if readable, isJWT := trimSignature(l.IDToken); isJWT {
-		masked.IDToken = readable + ".removed"
+		stubbed.IDToken = readable + ".removed"
 	}
-	return masked
+	return stubbed
 }
 
 // trimSignature returns the header and claims of a JWT, without its signature. It reports false for any other token.

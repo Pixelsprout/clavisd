@@ -107,7 +107,7 @@ func (a App) Init(ctx context.Context, backend string) error {
 	return nil
 }
 
-// Import stores a secret and prints the stub to use in the VM in its place.
+// Import stores a secret and prints the stub to use in its place.
 func (a App) Import(ctx context.Context, name string, hosts []string) error {
 	// The URL parser gives each host the form that the proxy compares requests with.
 	bound := make([]string, 0, len(hosts))
@@ -163,11 +163,12 @@ func (a App) List(ctx context.Context) error {
 	return nil
 }
 
-// Login logs in to a provider in the browser, stores the login and prints how to use its stub in the VM.
+// Login logs in to a provider in the browser, stores the login and prints how to give its stub to the tool.
 func (a App) Login(ctx context.Context, name string) error {
 	provider, ok := a.Providers[name]
 	if !ok {
-		return fmt.Errorf("unknown provider %q (valid: %s)", name, strings.Join(slices.Sorted(maps.Keys(a.Providers)), ", "))
+		valid := slices.Sorted(maps.Keys(a.Providers))
+		return fmt.Errorf("unknown provider %q (valid: %s)", name, strings.Join(valid, ", "))
 	}
 	// Asked first, so a wrong passphrase does not waste a login.
 	_, dbek, err := a.unlock(ctx)
@@ -187,19 +188,29 @@ func (a App) Login(ctx context.Context, name string) error {
 	if _, err := fmt.Fprintf(a.Out, "Open this page and approve the login:\n\n%s\n\n", loginURL); err != nil {
 		return fmt.Errorf("print login URL: %w", err)
 	}
-	pasted, err := a.AskHidden("Paste the code from the page, or the address of the page if it does not load: ")
+	answer, err := a.AskHidden("Paste the code from the page, or the address of the page if it does not load: ")
 	if err != nil {
 		return fmt.Errorf("read code: %w", err)
 	}
-	// A page shows the code as "code#state". A redirect to this machine has both in its address.
-	code, pastedState, hasState := strings.Cut(strings.TrimSpace(string(pasted)), "#")
-	if redirect, err := url.Parse(code); err == nil && redirect.Query().Has("code") {
-		code, pastedState, hasState = redirect.Query().Get("code"), redirect.Query().Get("state"), true
+	pasted := strings.TrimSpace(string(answer))
+
+	// A page shows the code as "code#state".
+	code, pastedState, _ := strings.Cut(pasted, "#")
+	// A redirect to this machine has the code and the state in its address.
+	if strings.HasPrefix(pasted, "http") {
+		redirect, err := url.Parse(pasted)
+		if err != nil {
+			return fmt.Errorf("parse pasted address: %w", err)
+		}
+		code = redirect.Query().Get("code")
+		pastedState = redirect.Query().Get("state")
 	}
-	if hasState && pastedState != state {
+	if pastedState != "" && pastedState != state {
 		return errors.New("the code is from another login attempt")
 	}
-	login, err := provider.Exchange(ctx, &http.Client{Timeout: 30 * time.Second}, code, state, verifier)
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	login, err := provider.ExchangeCode(ctx, client, code, state, verifier)
 	if err != nil {
 		return fmt.Errorf("log in: %w", err)
 	}
@@ -213,15 +224,15 @@ func (a App) Login(ctx context.Context, name string) error {
 	}
 	setup, err := provider.Setup(stub, login)
 	if err != nil {
-		return fmt.Errorf("prepare VM setup: %w", err)
+		return fmt.Errorf("prepare setup: %w", err)
 	}
-	if _, err := fmt.Fprintf(a.Out, "Logged in. Run this in the VM:\n\n%s\n", setup); err != nil {
-		return fmt.Errorf("print VM setup: %w", err)
+	if _, err := fmt.Fprintf(a.Out, "Logged in. Run this to give the stub to the tool:\n\n%s\n", setup); err != nil {
+		return fmt.Errorf("print setup: %w", err)
 	}
 	return nil
 }
 
-// Delete removes a secret. The stub in the VM stops working.
+// Delete removes a secret. Its stub stops working.
 func (a App) Delete(ctx context.Context, name string) error {
 	if err := a.Store.DeleteSecret(ctx, name); err != nil {
 		return fmt.Errorf("delete %s: %w", name, err)
@@ -229,7 +240,7 @@ func (a App) Delete(ctx context.Context, name string) error {
 	return nil
 }
 
-// CA prints the interception CA certificate to install in the VM.
+// CA prints the interception CA certificate that clients must trust.
 func (a App) CA(ctx context.Context) error {
 	meta, err := a.Store.GetMeta(ctx)
 	if err != nil {
@@ -288,7 +299,7 @@ func (a App) AuditVerify(ctx context.Context) error {
 	return nil
 }
 
-// unlock asks for the passphrase and unwraps the DBEK. The master key exists only inside this function.
+// unlock asks for the passphrase and returns the settings and the DBEK.
 func (a App) unlock(ctx context.Context) (store.Meta, []byte, error) {
 	meta, err := a.Store.GetMeta(ctx)
 	if err != nil {

@@ -20,7 +20,7 @@ const usage = `usage: clavisd <command> [flags]
   list          show secret metadata
   delete        remove a secret                  --name NAME
   login         log in to an OAuth provider      --name PROVIDER
-  ca            print the CA certificate for the VM
+  ca            print the CA certificate that clients must trust
   serve         run the proxy                   [--listen ADDR]
   audit-verify  check the audit log chain`
 
