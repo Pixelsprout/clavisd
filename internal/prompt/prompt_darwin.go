@@ -7,10 +7,14 @@ import (
 	"strings"
 )
 
-// script shows the dialog. The message is argument 1, so AppleScript never parses it.
-const script = `on run argv
-	display dialog (item 1 of argv) with title "Clavis" buttons {"` + labelDeny + `", "` + labelOnce + `", "` + labelSession + `"} default button "` + labelDeny + `" with icon caution giving up after ` + timeoutSeconds + `
+const (
+	lockIcon = "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/LockedIcon.icns" // padlock that ships with macOS
+
+	// script shows the dialog. The message is argument 1, so AppleScript never parses it.
+	script = `on run argv
+	display dialog (item 1 of argv) with title "Clavis" buttons {"` + labelDeny + `", "` + labelOnce + `", "` + labelSession + `"} default button "` + labelDeny + `" with icon POSIX file "` + lockIcon + `" giving up after ` + timeoutSeconds + `
 end run`
+)
 
 // Ask shows a macOS dialog. The client's ctx closes it if the client gives up first.
 func Ask(ctx context.Context, r Request) (Decision, error) {

@@ -30,5 +30,5 @@ type Request struct {
 // message is given to the dialog tool as plain data, never as script or markup: the client controls the URL.
 func (r Request) message() string {
 	// A long path must not push the host line out of view.
-	return fmt.Sprintf("%s\n\nHost: %s\n%s %.200s", r.Question, r.Host, r.Method, r.Path)
+	return fmt.Sprintf("%s\n\nHost: %s\nRequest: %s %.200s", r.Question, r.Host, r.Method, r.Path)
 }
