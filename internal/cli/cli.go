@@ -281,8 +281,20 @@ func (a App) Serve(ctx context.Context, listen string) error {
 	return nil
 }
 
-// AuditVerify checks the audit chain and prints the entry count.
-func (a App) AuditVerify(ctx context.Context) error {
+// Logs prints the newest audit entries as stored, newest first. It does not check the chain.
+func (a App) Logs(ctx context.Context, limit int) error {
+	entries, err := a.Store.ListAudit(ctx, limit)
+	if err != nil {
+		return fmt.Errorf("load audit log: %w", err)
+	}
+	if err := a.printEntries(entries); err != nil {
+		return fmt.Errorf("print audit log: %w", err)
+	}
+	return nil
+}
+
+// Audit checks the audit chain. It prints the entries that fail, and fails if there are any.
+func (a App) Audit(ctx context.Context) error {
 	_, dbek, err := a.unlock(ctx)
 	if err != nil {
 		return fmt.Errorf("unlock database: %w", err)
@@ -291,12 +303,36 @@ func (a App) AuditVerify(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("derive audit key: %w", err)
 	}
-	count, err := a.Store.VerifyAudit(ctx, auditKey)
+	count, failed, err := a.Store.VerifyAudit(ctx, auditKey)
 	if err != nil {
 		return fmt.Errorf("verify audit log: %w", err)
 	}
-	if _, err := fmt.Fprintf(a.Out, "%d entries, chain intact\n", count); err != nil {
-		return fmt.Errorf("print result: %w", err)
+	if len(failed) == 0 {
+		if _, err := fmt.Fprintf(a.Out, "%d entries, chain intact\n", count); err != nil {
+			return fmt.Errorf("print result: %w", err)
+		}
+		return nil
+	}
+	if err := a.printEntries(failed); err != nil {
+		return fmt.Errorf("print failed entries: %w", err)
+	}
+	return fmt.Errorf("%d of %d entries fail the chain check", len(failed), count)
+}
+
+// printEntries prints audit entries as a table.
+func (a App) printEntries(entries []store.AuditEntry) error {
+	table := tabwriter.NewWriter(a.Out, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(table, "TIME (UTC)\tSECRET\tDECISION\tMETHOD\tURL"); err != nil {
+		return fmt.Errorf("print header: %w", err)
+	}
+	for _, e := range entries {
+		_, err := fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", e.At.Format(time.DateTime), e.Secret, e.Decision, e.Method, e.URL)
+		if err != nil {
+			return fmt.Errorf("print entry: %w", err)
+		}
+	}
+	if err := table.Flush(); err != nil {
+		return fmt.Errorf("print table: %w", err)
 	}
 	return nil
 }

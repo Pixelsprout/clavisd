@@ -156,8 +156,9 @@ func TestAllowOnceSendsTheRealSecretAndAudits(t *testing.T) {
 	if got := f.bound.received(); len(got) != 1 || got[0] != "Bearer "+realToken {
 		t.Fatalf("upstream received %q", got)
 	}
-	if count, err := f.proxy.Store.VerifyAudit(t.Context(), f.proxy.AuditKey); err != nil || count != 1 {
-		t.Fatalf("VerifyAudit = %d, %v", count, err)
+	count, failed, err := f.proxy.Store.VerifyAudit(t.Context(), f.proxy.AuditKey)
+	if err != nil || count != 1 || len(failed) != 0 {
+		t.Fatalf("VerifyAudit = %d, %v, %v", count, failed, err)
 	}
 }
 

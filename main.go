@@ -22,7 +22,8 @@ const usage = `usage: clavisd <command> [flags]
   login         log in to an OAuth provider      --name PROVIDER
   ca            print the CA certificate that clients must trust
   serve         run the proxy                   [--listen ADDR]
-  audit-verify  check the audit log chain`
+  logs          print the newest audit log entries  [--limit N]
+  audit         check the audit log chain, print the entries that fail`
 
 // main prints the error of run and sets the exit code.
 func main() {
@@ -42,6 +43,7 @@ func run(args []string) (err error) {
 	name := flags.String("name", "", "secret or provider name")
 	hosts := flags.String("hosts", "", "comma-separated exact hosts the secret may be sent to")
 	listen := flags.String("listen", "127.0.0.1:8177", "proxy listen address")
+	limit := flags.Int("limit", 50, "number of audit log entries to print")
 	if err := flags.Parse(args[1:]); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
 	}
@@ -77,8 +79,10 @@ func run(args []string) (err error) {
 		err = app.CA(ctx)
 	case "serve":
 		err = app.Serve(ctx, *listen)
-	case "audit-verify":
-		err = app.AuditVerify(ctx)
+	case "logs":
+		err = app.Logs(ctx, *limit)
+	case "audit":
+		err = app.Audit(ctx)
 	default:
 		return fmt.Errorf("unknown command %q\n%s", args[0], usage)
 	}

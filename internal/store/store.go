@@ -343,28 +343,56 @@ func (s *Store) AppendAudit(ctx context.Context, key []byte, e AuditEntry) error
 	return nil
 }
 
-// VerifyAudit recomputes the chain from the stored bytes and returns the entry count.
-func (s *Store) VerifyAudit(ctx context.Context, key []byte) (count int, err error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, entry, mac FROM audit ORDER BY id`)
+// ListAudit returns the newest entries as stored, newest first. It does not check the chain.
+func (s *Store) ListAudit(ctx context.Context, limit int) (entries []AuditEntry, err error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT entry FROM audit ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
-		return 0, fmt.Errorf("query audit log: %w", err)
+		return nil, fmt.Errorf("query audit log: %w", err)
+	}
+	defer func() { err = errors.Join(err, rows.Close()) }()
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, fmt.Errorf("scan audit entry: %w", err)
+		}
+		var e AuditEntry
+		if err := json.Unmarshal(raw, &e); err != nil {
+			return nil, fmt.Errorf("decode audit entry: %w", err)
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read audit log: %w", err)
+	}
+	return entries, nil
+}
+
+// VerifyAudit checks the chain. It returns the number of entries and the entries that fail.
+func (s *Store) VerifyAudit(ctx context.Context, key []byte) (count int, failed []AuditEntry, err error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT entry, mac FROM audit ORDER BY id`)
+	if err != nil {
+		return 0, nil, fmt.Errorf("query audit log: %w", err)
 	}
 	defer func() { err = errors.Join(err, rows.Close()) }()
 	prev := make([]byte, crypto.MACSize)
 	for rows.Next() {
-		var id int
-		var entry string
+		var raw []byte
 		var mac []byte
-		if err := rows.Scan(&id, &entry, &mac); err != nil {
-			return 0, fmt.Errorf("scan audit entry: %w", err)
+		if err := rows.Scan(&raw, &mac); err != nil {
+			return 0, nil, fmt.Errorf("scan audit entry: %w", err)
 		}
-		if !hmac.Equal(mac, crypto.ChainMAC(key, prev, []byte(entry))) {
-			return 0, fmt.Errorf("audit chain broken at entry %d", id)
+		count++
+		if !hmac.Equal(mac, crypto.ChainMAC(key, prev, raw)) {
+			var e AuditEntry
+			if err := json.Unmarshal(raw, &e); err != nil {
+				return 0, nil, fmt.Errorf("decode audit entry: %w", err)
+			}
+			failed = append(failed, e)
 		}
-		count, prev = count+1, mac
+		prev = mac
 	}
 	if err := rows.Err(); err != nil {
-		return 0, fmt.Errorf("read audit log: %w", err)
+		return 0, nil, fmt.Errorf("read audit log: %w", err)
 	}
-	return count, nil
+	return count, failed, nil
 }

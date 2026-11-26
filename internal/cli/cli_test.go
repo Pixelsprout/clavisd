@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"clavisd/internal/crypto"
 	"clavisd/internal/oauth"
 	"clavisd/internal/store"
 )
@@ -136,5 +137,60 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 	secrets, err := st.ListSecrets(ctx)
 	if err != nil || len(secrets) != 1 || secrets[0].Kind != store.KindOAuth || secrets[0].Hosts[0] != "api.acme.test" {
 		t.Fatalf("stored %+v, %v", secrets, err)
+	}
+}
+
+func TestLogsPrintsNewestFirstAndAuditPrintsOnlyFailedEntries(t *testing.T) {
+	ctx := t.Context()
+	var out bytes.Buffer
+	app := App{
+		DBPath: filepath.Join(t.TempDir(), "clavis.db"),
+		Ask:    func(string, bool) ([]byte, error) { return []byte("correct horse"), nil },
+		Out:    &out,
+	}
+	if err := app.Init(ctx, "passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(app.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	app.Store = st
+	_, dbek, err := app.unlock(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditKey, err := crypto.SubKey(dbek, "audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := store.AuditEntry{Secret: "github", Method: "GET", URL: "https://api.github.com/user", Decision: "allow-once"}
+	if err := st.AppendAudit(ctx, auditKey, entry); err != nil {
+		t.Fatal(err)
+	}
+	newest := store.AuditEntry{Secret: "github", Method: "GET", URL: "https://api.github.com/user", Decision: "deny"}
+	if err := st.AppendAudit(ctx, auditKey, newest); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := app.Logs(ctx, 1); err != nil || !strings.Contains(out.String(), "deny") || strings.Contains(out.String(), "allow-once") {
+		t.Fatalf("Logs printed %q, %v; want only the newest entry", out.String(), err)
+	}
+	out.Reset()
+	if err := app.Audit(ctx); err != nil || out.String() != "2 entries, chain intact\n" {
+		t.Fatalf("Audit printed %q, %v", out.String(), err)
+	}
+	out.Reset()
+	// A key that did not write the chain stands in for a changed entry.
+	if err := st.AppendAudit(ctx, []byte("another key"), store.AuditEntry{Secret: "forged"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Audit(ctx); err == nil || !strings.Contains(out.String(), "forged") || strings.Contains(out.String(), "github") {
+		t.Fatalf("Audit printed %q, %v; want only the failed entry", out.String(), err)
 	}
 }

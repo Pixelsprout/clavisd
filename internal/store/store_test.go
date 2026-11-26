@@ -108,12 +108,14 @@ func TestAuditChainDetectsTampering(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if count, err := s.VerifyAudit(t.Context(), testKey); err != nil || count != 3 {
-				t.Fatalf("VerifyAudit = %d, %v", count, err)
+			count, failed, err := s.VerifyAudit(t.Context(), testKey)
+			if err != nil || count != 3 || len(failed) != 0 {
+				t.Fatalf("VerifyAudit = %d, %v, %v", count, failed, err)
 			}
 			exec(t, s, tamper)
-			if _, err := s.VerifyAudit(t.Context(), testKey); err == nil {
-				t.Fatal("VerifyAudit passed a tampered log")
+			_, failed, err = s.VerifyAudit(t.Context(), testKey)
+			if err != nil || len(failed) != 1 {
+				t.Fatalf("VerifyAudit found %v, %v; want the one tampered entry", failed, err)
 			}
 		})
 	}

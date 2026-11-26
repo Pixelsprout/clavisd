@@ -1,5 +1,6 @@
 DIST := dist
-BIN  := $(DIST)/clavisd
+# One binary per operating system, so a build on one never replaces the binary of the other.
+OSES := darwin linux
 COVERAGE_PROFILE := $(DIST)/coverage.out
 
 .PHONY: all build test lint clean
@@ -9,11 +10,17 @@ all: lint test build
 $(DIST):
 	@mkdir -p $@
 
-build: | $(DIST)
-	go build -o $(BIN) .
+build: $(OSES:%=build-%)
 
-lint:
-	golangci-lint run ./...
+# CGO_ENABLED=0: the binary is the same on whichever machine builds it.
+build-%: | $(DIST)
+	CGO_ENABLED=0 GOOS=$* go build -o $(DIST)/$*/clavisd .
+
+lint: $(OSES:%=lint-%)
+
+# Each operating system has its own files, so each gets its own lint run.
+lint-%:
+	GOOS=$* golangci-lint run ./...
 
 test: | $(DIST)
 	go test -race -coverprofile=$(COVERAGE_PROFILE) ./...
