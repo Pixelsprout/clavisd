@@ -6,11 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 
-	"clavisd/internal/cli"
-	"clavisd/internal/harden"
-	"clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/cli"
+	"github.com/reznik99/clavisd/internal/harden"
+	"github.com/reznik99/clavisd/internal/store"
 )
 
 // usage is printed when the command line is wrong.
@@ -31,7 +32,8 @@ const usage = `usage: clavisd <command> [flags]
 
 A flag in brackets is asked for when it is missing and a terminal is attached.`
 
-// version is set by the Makefile from git describe.
+// version is set by the Makefile from git describe. A go install build has no Makefile, but carries the
+// module version it was asked for.
 var version = "dev"
 
 // groups are the commands that take a verb, with their verbs for the error message.
@@ -83,6 +85,9 @@ func run(args []string) (err error) {
 		return fmt.Errorf("set up: %w", err)
 	}
 	app.Version = version
+	if info, ok := debug.ReadBuildInfo(); version == "dev" && ok && info.Main.Version != "(devel)" {
+		app.Version = info.Main.Version
+	}
 	ctx := context.Background()
 	commands := map[string]func() error{
 		"init":          func() error { return app.Init(ctx, *backend) },

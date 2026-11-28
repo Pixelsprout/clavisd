@@ -26,13 +26,13 @@ import (
 
 	"golang.org/x/term"
 
-	"clavisd/internal/crypto"
-	"clavisd/internal/fido2"
-	"clavisd/internal/harden"
-	"clavisd/internal/oauth"
-	"clavisd/internal/prompt"
-	"clavisd/internal/proxy"
-	"clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/crypto"
+	"github.com/reznik99/clavisd/internal/fido2"
+	"github.com/reznik99/clavisd/internal/harden"
+	"github.com/reznik99/clavisd/internal/oauth"
+	"github.com/reznik99/clavisd/internal/prompt"
+	"github.com/reznik99/clavisd/internal/proxy"
+	"github.com/reznik99/clavisd/internal/store"
 )
 
 var (

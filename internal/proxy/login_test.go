@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"clavisd/internal/oauth"
-	"clavisd/internal/prompt"
+	"github.com/reznik99/clavisd/internal/oauth"
+	"github.com/reznik99/clavisd/internal/prompt"
 )
 
 func TestExpiredLoginIsRefreshedOnce(t *testing.T) {

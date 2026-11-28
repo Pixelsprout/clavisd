@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/store"
 )
 
 // findStubs returns the stubs in the header values, Basic credentials and query string of req.

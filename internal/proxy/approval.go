@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"time"
 
-	"clavisd/internal/prompt"
-	"clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/prompt"
+	"github.com/reznik99/clavisd/internal/store"
 )
 
 const (

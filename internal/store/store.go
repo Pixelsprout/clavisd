@@ -19,7 +19,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"clavisd/internal/crypto"
+	"github.com/reznik99/clavisd/internal/crypto"
 )
 
 const (

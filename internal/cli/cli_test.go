@@ -16,9 +16,9 @@ import (
 	"strings"
 	"testing"
 
-	"clavisd/internal/crypto"
-	"clavisd/internal/oauth"
-	"clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/crypto"
+	"github.com/reznik99/clavisd/internal/oauth"
+	"github.com/reznik99/clavisd/internal/store"
 )
 
 func TestSecretLifecycle(t *testing.T) {

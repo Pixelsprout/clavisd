@@ -164,6 +164,14 @@ and the accessibility bus off.
 **Not exportable.** There is no command that prints a secret. Once imported, a
 secret only ever leaves the host inside a request you approved.
 
+## Install
+
+Binaries for Linux and macOS are on the [releases page](https://github.com/reznik99/clavisd/releases), or:
+
+```sh
+go install github.com/reznik99/clavisd@latest
+```
+
 ## Build
 
 Linux and macOS, one static binary each. Go 1.27, no cgo.

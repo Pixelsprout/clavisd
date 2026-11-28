@@ -17,7 +17,7 @@ import (
 	"strconv"
 	"strings"
 
-	"clavisd/internal/crypto"
+	"github.com/reznik99/clavisd/internal/crypto"
 )
 
 const (

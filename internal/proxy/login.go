@@ -13,8 +13,8 @@ import (
 
 	"github.com/elazarl/goproxy"
 
-	"clavisd/internal/oauth"
-	"clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/oauth"
+	"github.com/reznik99/clavisd/internal/store"
 )
 
 const (

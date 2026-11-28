@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"clavisd/internal/crypto"
-	"clavisd/internal/prompt"
-	"clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/crypto"
+	"github.com/reznik99/clavisd/internal/prompt"
+	"github.com/reznik99/clavisd/internal/store"
 )
 
 // Run every benchmark with: go test ./internal/proxy -run '^$' -bench . -benchmem
