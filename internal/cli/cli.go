@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -40,12 +41,13 @@ var (
 
 // App runs the clavisd commands. Tests replace the terminal with their own functions.
 type App struct {
-	DBPath     string                                            // database file
-	Store      *store.Store                                      // open database; every command except Init needs it
-	Providers  map[string]oauth.Provider                         // OAuth providers of the login command, by name
-	Ask        func(label string, isHidden bool) ([]byte, error) // asks on the terminal; a hidden answer is not shown
-	ReadSecret func() ([]byte, error)                            // reads the secret to import
-	Out        io.Writer                                         // where command output goes
+	DBPath      string                                            // database file
+	Store       *store.Store                                      // open database; every command except Init needs it
+	Providers   map[string]oauth.Provider                         // OAuth providers of the login command, by name
+	Ask         func(label string, isHidden bool) ([]byte, error) // asks on the terminal; a hidden answer is not shown
+	ReadSecret  func() ([]byte, error)                            // reads the secret to import
+	Out         io.Writer                                         // where command output goes
+	Interactive bool                                              // a terminal is attached: missing flags are asked for
 }
 
 // Default wires the App to the terminal. CLAVIS_DB overrides the database path.
@@ -58,7 +60,58 @@ func Default() (App, error) {
 		}
 		path = filepath.Join(dir, "clavisd", "clavis.db")
 	}
-	return App{DBPath: path, Providers: oauth.Providers, Ask: readTTY, ReadSecret: readSecret, Out: os.Stdout}, nil
+	return App{
+		DBPath: path, Providers: oauth.Providers, Ask: readTTY, ReadSecret: readSecret, Out: os.Stdout,
+		Interactive: term.IsTerminal(int(os.Stdin.Fd())),
+	}, nil
+}
+
+// fill returns the flag's value, or asks for it when a terminal is attached. Without one, a missing flag
+// is an error, so a script fails instead of hanging on a prompt.
+func (a App) fill(value, flag, label string) (string, error) {
+	if value != "" {
+		return value, nil
+	}
+	if !a.Interactive {
+		return "", fmt.Errorf("missing --%s", flag)
+	}
+	answer, err := a.Ask(label+": ", false)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", flag, err)
+	}
+	if value = strings.TrimSpace(string(answer)); value == "" {
+		return "", fmt.Errorf("missing --%s", flag)
+	}
+	return value, nil
+}
+
+// choose asks the user to pick one of options by number, on the terminal. The first is the default.
+func (a App) choose(label string, options []string) (int, error) {
+	if len(options) == 1 {
+		return 0, nil
+	}
+	if !a.Interactive {
+		return 0, fmt.Errorf("%s: %d choices and no terminal to ask on", label, len(options))
+	}
+	var menu strings.Builder
+	menu.WriteString(label + "\n")
+	for i, option := range options {
+		fmt.Fprintf(&menu, "  %d) %s\n", i+1, option)
+	}
+	menu.WriteString("Choice [1]: ")
+	answer, err := a.Ask(menu.String(), false)
+	if err != nil {
+		return 0, fmt.Errorf("read choice: %w", err)
+	}
+	text := strings.TrimSpace(string(answer))
+	if text == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(text)
+	if err != nil || n < 1 || n > len(options) {
+		return 0, fmt.Errorf("choice %q is not between 1 and %d", text, len(options))
+	}
+	return n - 1, nil
 }
 
 // Init creates the database, with a new DBEK and a new interception CA. The backend decides what wraps
@@ -67,6 +120,14 @@ func (a App) Init(ctx context.Context, backend string) error {
 	// Checked again by store.Create; this only saves typing a passphrase for nothing.
 	if _, err := os.Stat(a.DBPath); err == nil {
 		return fmt.Errorf("database %s already exists", a.DBPath)
+	}
+	if backend == "" {
+		choice, err := a.choose("What wraps the master key?",
+			[]string{"a passphrase", "a FIDO2 security key, with its PIN and a touch"})
+		if err != nil {
+			return err
+		}
+		backend = string([]store.Backend{store.BackendPassphrase, store.BackendFIDO2}[choice])
 	}
 	meta := store.Meta{Backend: store.Backend(backend)}
 	kek, err := a.newWrappingKey(ctx, &meta)
@@ -116,8 +177,19 @@ func (a App) newWrappingKey(ctx context.Context, meta *store.Meta) ([]byte, erro
 		}
 		return crypto.KeyFromPassphrase(passphrase, meta.KDFSalt), nil
 	case store.BackendFIDO2:
-		var err error
-		if meta.Credential, err = fido2.Enroll(ctx); err != nil {
+		devices, err := fido2.ListDevices(ctx)
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(devices))
+		for _, d := range devices {
+			names = append(names, d.Path+"  "+d.Description)
+		}
+		choice, err := a.choose("Which key?", names)
+		if err != nil {
+			return nil, err
+		}
+		if meta.Credential, err = fido2.Enroll(ctx, devices[choice].Path); err != nil {
 			return nil, fmt.Errorf("enroll key: %w", err)
 		}
 		if meta.KDFSalt, err = crypto.RandomBytes(fido2.SaltSize); err != nil {
@@ -151,10 +223,18 @@ func (a App) wrappingKey(ctx context.Context, meta store.Meta) ([]byte, error) {
 }
 
 // Import stores a secret and prints the stub to use in its place.
-func (a App) Import(ctx context.Context, name string, hosts []string) error {
+func (a App) Import(ctx context.Context, name, hosts string) error {
+	name, err := a.fill(name, "name", "Secret name")
+	if err != nil {
+		return err
+	}
+	hosts, err = a.fill(hosts, "hosts", "Hosts it may be sent to, comma-separated")
+	if err != nil {
+		return err
+	}
 	// The URL parser gives each host the form that the proxy compares requests with.
-	bound := make([]string, 0, len(hosts))
-	for _, host := range hosts {
+	var bound []string
+	for host := range strings.SplitSeq(hosts, ",") {
 		host = strings.TrimSpace(host)
 		u, err := url.Parse("https://" + host)
 		if err != nil {
@@ -208,9 +288,16 @@ func (a App) List(ctx context.Context) error {
 
 // Login logs in to a provider in the browser, stores the login and prints how to give its stub to the tool.
 func (a App) Login(ctx context.Context, name string) error {
+	valid := slices.Sorted(maps.Keys(a.Providers))
+	if name == "" {
+		choice, err := a.choose("Which provider?", valid)
+		if err != nil {
+			return err
+		}
+		name = valid[choice]
+	}
 	provider, ok := a.Providers[name]
 	if !ok {
-		valid := slices.Sorted(maps.Keys(a.Providers))
 		return fmt.Errorf("unknown provider %q (valid: %s)", name, strings.Join(valid, ", "))
 	}
 	// Asked first, so a wrong passphrase does not waste a login.
@@ -278,6 +365,10 @@ func (a App) Login(ctx context.Context, name string) error {
 
 // Delete removes a secret. Its stub stops working.
 func (a App) Delete(ctx context.Context, name string) error {
+	name, err := a.fill(name, "name", "Secret name")
+	if err != nil {
+		return err
+	}
 	if err := a.Store.DeleteSecret(ctx, name); err != nil {
 		return fmt.Errorf("delete %s: %w", name, err)
 	}

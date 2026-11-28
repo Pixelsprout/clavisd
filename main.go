@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"strings"
 
 	"clavisd/internal/cli"
 	"clavisd/internal/harden"
@@ -17,14 +16,16 @@ import (
 const usage = `usage: clavisd <command> [flags]
 
   init          create the database             [--backend passphrase|fido2]
-  import        store a secret, print its stub   --name NAME --hosts HOST[,HOST...]
+  import        store a secret, print its stub   [--name NAME] [--hosts HOST[,HOST...]]
   list          show secret metadata
-  delete        remove a secret                  --name NAME
-  login         log in to an OAuth provider      --name PROVIDER
+  delete        remove a secret                  [--name NAME]
+  login         log in to an OAuth provider      [--name PROVIDER]
   ca            print the CA certificate that clients must trust
   serve         run the proxy                   [--listen ADDR]
   logs          print the newest audit log entries  [--limit N]
-  audit         check the audit log chain, print the entries that fail`
+  audit         check the audit log chain, print the entries that fail
+
+A flag in brackets is asked for when it is missing and a terminal is attached.`
 
 // main prints the error of run and sets the exit code.
 func main() {
@@ -44,7 +45,7 @@ func run(args []string) (err error) {
 		return fmt.Errorf("harden process: %w", err)
 	}
 	flags := flag.NewFlagSet(args[0], flag.ExitOnError)
-	backend := flags.String("backend", "passphrase", "what wraps the master key: passphrase or fido2")
+	backend := flags.String("backend", "", "what wraps the master key: passphrase or fido2")
 	name := flags.String("name", "", "secret or provider name")
 	hosts := flags.String("hosts", "", "comma-separated exact hosts the secret may be sent to")
 	listen := flags.String("listen", "127.0.0.1:8177", "proxy listen address")
@@ -73,7 +74,7 @@ func run(args []string) (err error) {
 
 	switch args[0] {
 	case "import":
-		err = app.Import(ctx, *name, strings.Split(*hosts, ","))
+		err = app.Import(ctx, *name, *hosts)
 	case "list":
 		err = app.List(ctx)
 	case "delete":

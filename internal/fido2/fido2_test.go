@@ -41,14 +41,14 @@ case "$*" in *" -h "*) printf '%s' "$salt$cred" | sha256sum | cut -c1-64 | xxd -
 }
 
 func TestEnrollReturnsTheCredentialID(t *testing.T) {
-	fakeTools(t, "/dev/hidraw9")
-	id, err := Enroll(t.Context())
+	fakeTools(t, "/dev/hidraw9", "/dev/hidraw10")
+	devices, err := ListDevices(t.Context())
+	if err != nil || len(devices) != 2 || devices[1].Path != "/dev/hidraw10" || !strings.Contains(devices[0].Description, "YubiKey") {
+		t.Fatalf("Devices = %+v, %v", devices, err)
+	}
+	id, err := Enroll(t.Context(), devices[0].Path)
 	if err != nil || string(id) != "cred-id-1" {
 		t.Fatalf("Enroll = %q, %v", id, err)
-	}
-	fakeTools(t, "/dev/hidraw9", "/dev/hidraw10")
-	if _, err := Enroll(t.Context()); err == nil || !strings.Contains(err.Error(), "2 FIDO2 keys") {
-		t.Fatalf("Enroll with two keys: %v", err)
 	}
 }
 
@@ -88,12 +88,12 @@ func TestSecretDependsOnTheSalt(t *testing.T) {
 
 func TestNoKeyAndNoToolsFail(t *testing.T) {
 	fakeTools(t)
-	if _, err := Enroll(t.Context()); err == nil || !strings.Contains(err.Error(), "no FIDO2 key") {
-		t.Fatalf("Enroll without a key: %v", err)
+	if _, err := ListDevices(t.Context()); err == nil || !strings.Contains(err.Error(), "no FIDO2 key") {
+		t.Fatalf("Devices without a key: %v", err)
 	}
 	t.Setenv("PATH", t.TempDir())
-	if _, err := Enroll(t.Context()); err == nil || !strings.Contains(err.Error(), "not found") {
-		t.Fatalf("Enroll without tools: %v", err)
+	if _, err := ListDevices(t.Context()); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("Devices without tools: %v", err)
 	}
 }
 

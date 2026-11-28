@@ -28,18 +28,15 @@ const (
 	SaltSize = 32
 )
 
-// Enroll runs authenticatorMakeCredential with the hmac-secret extension on the one key plugged in and
-// returns the credential id. The credential is not resident, so every later assertion must present the
-// id. With several keys plugged in it refuses rather than guess which one is being enrolled.
-func Enroll(ctx context.Context) ([]byte, error) {
-	devices, err := listDevices(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(devices) > 1 {
-		return nil, fmt.Errorf("%d FIDO2 keys plugged in: leave only the one to enroll", len(devices))
-	}
-	device := devices[0]
+// Device is one plugged-in key as fido2-token lists it.
+type Device struct {
+	Path        string // what the tools take as the device argument
+	Description string // vendor, product and name, for the user
+}
+
+// Enroll runs authenticatorMakeCredential with the hmac-secret extension on device and returns the
+// credential id. The credential is not resident, so every later assertion must present the id.
+func Enroll(ctx context.Context, device string) ([]byte, error) {
 	// Lines: client data hash, relying party id, user name, user id. None of them is a secret.
 	hash, err := crypto.RandomBytes(32)
 	if err != nil {
@@ -105,7 +102,7 @@ func HMACSecret(ctx context.Context, credentialID, salt []byte) ([]byte, error) 
 // assertion with user presence off, which a key without the credential answers with NO_CREDENTIALS at
 // once, no touch and no PIN. Any other answer, including a demand for verification, identifies the holder.
 func deviceWithCredential(ctx context.Context, credentialID []byte) (string, error) {
-	devices, err := listDevices(ctx)
+	devices, err := ListDevices(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -115,16 +112,16 @@ func deviceWithCredential(ctx context.Context, credentialID []byte) (string, err
 			return "", err
 		}
 		input := strings.Join([]string{b64Encode(hash), rpID, b64Encode(credentialID)}, "\n") + "\n"
-		_, err = run(ctx, "fido2-assert", []string{"-G", "-t", "up=false", device}, input, true)
+		_, err = run(ctx, "fido2-assert", []string{"-G", "-t", "up=false", device.Path}, input, true)
 		if err == nil || !strings.Contains(err.Error(), "NO_CREDENTIALS") {
-			return device, nil
+			return device.Path, nil
 		}
 	}
 	return "", fmt.Errorf("none of the %d keys plugged in holds the credential", len(devices))
 }
 
-// listDevices parses fido2-token -L, one "<path>: vendor=..., product=..." line per key.
-func listDevices(ctx context.Context) ([]string, error) {
+// ListDevices parses fido2-token -L, one "<path>: vendor=..., product=... (name)" line per key.
+func ListDevices(ctx context.Context) ([]Device, error) {
 	lines, err := run(ctx, "fido2-token", []string{"-L"}, "", false)
 	if err != nil {
 		return nil, err
@@ -132,10 +129,10 @@ func listDevices(ctx context.Context) ([]string, error) {
 	if len(lines) == 0 {
 		return nil, errors.New("no FIDO2 key found: plug one in")
 	}
-	devices := make([]string, 0, len(lines))
+	devices := make([]Device, 0, len(lines))
 	for _, line := range lines {
-		device, _, _ := strings.Cut(line, ": ")
-		devices = append(devices, device)
+		path, description, _ := strings.Cut(line, ": ")
+		devices = append(devices, Device{Path: path, Description: description})
 	}
 	return devices, nil
 }

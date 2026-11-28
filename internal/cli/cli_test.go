@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -43,7 +44,7 @@ func TestSecretLifecycle(t *testing.T) {
 	})
 	app.Store = st
 
-	if err := app.Import(ctx, "github", []string{"api.github.com"}); err != nil {
+	if err := app.Import(ctx, "github", "api.github.com"); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(out.String(), "clavis_stub_github_") {
@@ -60,7 +61,7 @@ func TestSecretLifecycle(t *testing.T) {
 		t.Fatal("Delete reported success for a secret that is gone")
 	}
 	passphrase = "wrong"
-	if err := app.Import(ctx, "postman", []string{"api.getpostman.com"}); err == nil {
+	if err := app.Import(ctx, "postman", "api.getpostman.com"); err == nil {
 		t.Fatal("Import worked with the wrong passphrase")
 	}
 }
@@ -248,5 +249,81 @@ func TestInitRejectsAnUnknownBackend(t *testing.T) {
 	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db")}
 	if err := app.Init(t.Context(), "tpm"); err == nil || !strings.Contains(err.Error(), "unknown backend") {
 		t.Fatalf("Init(tpm): %v", err)
+	}
+}
+
+// answers scripts the terminal: each Ask returns the next answer, and records every label.
+type answers struct {
+	queue  []string
+	labels []string
+}
+
+func (q *answers) ask(label string, _ bool) ([]byte, error) {
+	q.labels = append(q.labels, label)
+	if len(q.queue) == 0 {
+		return nil, errors.New("asked more than scripted")
+	}
+	next := q.queue[0]
+	q.queue = q.queue[1:]
+	return []byte(next + "\n"), nil
+}
+
+func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
+	ctx := t.Context()
+	fakeFIDO2(t, "key-A")
+	// init with no backend picks fido2 from the menu; two keys listed, the second is chosen.
+	q := &answers{queue: []string{"2", "2"}}
+	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), Ask: q.ask, Out: &bytes.Buffer{}, Interactive: true}
+	twoKeys(t)
+	if err := app.Init(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(q.labels) != 2 || !strings.Contains(q.labels[0], "1) a passphrase") || !strings.Contains(q.labels[1], "2) /dev/hidraw10") {
+		t.Fatalf("menus shown: %q", q.labels)
+	}
+	st, err := store.Open(app.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	app.Store = st
+	meta, err := st.GetMeta(ctx)
+	if err != nil || meta.Backend != store.BackendFIDO2 {
+		t.Fatalf("meta = %+v, %v", meta, err)
+	}
+
+	// import with nothing on the command line asks for name and hosts.
+	q.queue = []string{"github", "api.github.com, uploads.github.com"}
+	app.ReadSecret = func() ([]byte, error) { return []byte("token"), nil }
+	if err := app.Import(ctx, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	secrets, err := st.ListSecrets(ctx)
+	if err != nil || len(secrets) != 1 || secrets[0].Name != "github" || len(secrets[0].Hosts) != 2 {
+		t.Fatalf("imported %+v, %v", secrets, err)
+	}
+
+	// Without a terminal a missing flag is an error, not a hang.
+	app.Interactive = false
+	if err := app.Import(ctx, "", "api.github.com"); err == nil || !strings.Contains(err.Error(), "missing --name") {
+		t.Fatalf("non-interactive import: %v", err)
+	}
+	fresh := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), Ask: q.ask, Out: &bytes.Buffer{}}
+	if err := fresh.Init(ctx, ""); err == nil || !strings.Contains(err.Error(), "no terminal") {
+		t.Fatalf("non-interactive init: %v", err)
+	}
+}
+
+// twoKeys makes the fake fido2-token list a second key, so the menu has something to choose.
+func twoKeys(t *testing.T) {
+	t.Helper()
+	dir, _, _ := strings.Cut(os.Getenv("PATH"), string(os.PathListSeparator))
+	script := "#!/bin/sh\necho '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'\necho '/dev/hidraw10: vendor=0x20a0, product=0x42b2 (Nitrokey 3)'\n"
+	if err := os.WriteFile(filepath.Join(dir, "fido2-token"), []byte(script), 0o700); err != nil { //nolint:gosec // test tool
+		t.Fatal(err)
 	}
 }
