@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -85,7 +86,9 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 		ClientID: "client", AuthorizeURL: "https://auth.acme.test/authorize?code=true", TokenURL: provider.URL,
 		RedirectURL: "https://auth.acme.test/callback", Scopes: []string{"read", "write"},
 		Hosts: []string{"api.acme.test"},
-		Setup: func(stub string, _ oauth.Login) (string, error) { return "export ACME_TOKEN=" + stub, nil },
+		Setup: func(_ context.Context, _ *http.Client, stub string, _ oauth.Login) (string, error) {
+			return "export ACME_TOKEN=" + stub, nil
+		},
 	}
 
 	var loginURL *url.URL

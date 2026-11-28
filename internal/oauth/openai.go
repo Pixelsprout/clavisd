@@ -1,9 +1,11 @@
 package oauth
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 )
 
@@ -20,7 +22,7 @@ var OpenAI = Provider{
 }
 
 // codexLoginFile returns the command that writes the login file of Codex. Codex reads the claims of its tokens from it.
-func codexLoginFile(stub string, login Login) (string, error) {
+func codexLoginFile(_ context.Context, _ *http.Client, stub string, login Login) (string, error) {
 	var claims struct {
 		Auth struct {
 			AccountID string `json:"chatgpt_account_id"`

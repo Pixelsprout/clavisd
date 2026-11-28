@@ -2,6 +2,8 @@ package oauth
 
 import (
 	"encoding/base64"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -47,7 +49,7 @@ func TestCodexLoginFileHoldsNoWorkingToken(t *testing.T) {
 		RefreshToken: "real-refresh",
 		IDToken:      testJWT(`{"https://api.openai.com/auth":{"chatgpt_account_id":"account-1"}}`, "id-signature"),
 	}
-	file, err := OpenAI.Setup("clavis_stub_openai_0123456789abcdef", login)
+	file, err := OpenAI.Setup(t.Context(), nil, "clavis_stub_openai_0123456789abcdef", login)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +68,15 @@ func TestCodexLoginFileHoldsNoWorkingToken(t *testing.T) {
 
 func TestClaudeCredentialsFileHoldsNoWorkingToken(t *testing.T) {
 	login := Login{AccessToken: "sk-ant-oat01-real-access", RefreshToken: "sk-ant-ort01-real-refresh"}
-	file, err := Anthropic.Setup("clavis_stub_anthropic_0123456789abcdef", login)
+	// The profile endpoint, which must see the real token.
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != anthropicProfileURL || r.Header.Get("Authorization") != "Bearer sk-ant-oat01-real-access" {
+			t.Errorf("profile request: %s %s %q", r.Method, r.URL, r.Header.Get("Authorization"))
+		}
+		body := `{"organization":{"organization_type":"claude_max","rate_limit_tier":"default_claude_max_5x"}}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	file, err := Anthropic.Setup(t.Context(), client, "clavis_stub_anthropic_0123456789abcdef", login)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +84,8 @@ func TestClaudeCredentialsFileHoldsNoWorkingToken(t *testing.T) {
 		`"accessToken": "clavis_stub_anthropic_0123456789abcdef"`,
 		`"refreshToken": "clavis_stub_anthropic_0123456789abcdef"`,
 		`"user:inference"`,
+		`"subscriptionType": "max"`,
+		`"rateLimitTier": "default_claude_max_5x"`,
 		"chmod 600 ~/.claude/.credentials.json",
 	} {
 		if !strings.Contains(file, want) {
@@ -86,6 +98,24 @@ func TestClaudeCredentialsFileHoldsNoWorkingToken(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeCredentialsFileWithoutAPlan(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("profile endpoint down")
+	})}
+	file, err := Anthropic.Setup(t.Context(), client, "clavis_stub_anthropic_0123456789abcdef", Login{AccessToken: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(file, `"accessToken"`) || strings.Contains(file, "subscriptionType") {
+		t.Errorf("login file without a plan:\n%s", file)
+	}
+}
+
+// roundTripFunc stands in for the network.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestOnlyAJWTKeepsReadableParts(t *testing.T) {
 	const stub = "clavis_stub_acme_0123456789abcdef"

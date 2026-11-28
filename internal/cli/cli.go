@@ -304,7 +304,7 @@ func (a App) Login(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("store login: %w", err)
 	}
-	setup, err := provider.Setup(stub, login)
+	setup, err := provider.Setup(ctx, client, stub, login)
 	if err != nil {
 		return fmt.Errorf("prepare setup: %w", err)
 	}

@@ -21,14 +21,16 @@ var Providers = map[string]Provider{"anthropic": Anthropic, "openai": OpenAI}
 
 // Provider is one OAuth service that Clavis can log in to.
 type Provider struct {
-	ClientID       string                                         // public client ID of the tool that the login is for
-	AuthorizeURL   string                                         // page where the user approves the login
-	TokenURL       string                                         // trades a code or a refresh token for tokens
-	RedirectURL    string                                         // page that the browser lands on after the approval
-	Scopes         []string                                       // what the login may do
-	Hosts          []string                                       // API hosts that receive the access token
-	IsFormExchange bool                                           // the code exchange is a form; a refresh is always JSON
-	Setup          func(stub string, login Login) (string, error) // returns the commands that give the stub to the tool
+	ClientID       string   // public client ID of the tool that the login is for
+	AuthorizeURL   string   // page where the user approves the login
+	TokenURL       string   // trades a code or a refresh token for tokens
+	RedirectURL    string   // page that the browser lands on after the approval
+	Scopes         []string // what the login may do
+	Hosts          []string // API hosts that receive the access token
+	IsFormExchange bool     // the code exchange is a form; a refresh is always JSON
+
+	// Setup returns the commands that give the stub to the tool. The client reaches the provider with the real login.
+	Setup func(ctx context.Context, client *http.Client, stub string, login Login) (string, error)
 }
 
 // Login is what a provider returns. Clavis stores it sealed, as the value of one secret.
