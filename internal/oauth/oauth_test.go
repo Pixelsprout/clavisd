@@ -64,6 +64,29 @@ func TestCodexLoginFileHoldsNoWorkingToken(t *testing.T) {
 	}
 }
 
+func TestClaudeCredentialsFileHoldsNoWorkingToken(t *testing.T) {
+	login := Login{AccessToken: "sk-ant-oat01-real-access", RefreshToken: "sk-ant-ort01-real-refresh"}
+	file, err := Anthropic.Setup("clavis_stub_anthropic_0123456789abcdef", login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"accessToken": "clavis_stub_anthropic_0123456789abcdef"`,
+		`"refreshToken": "clavis_stub_anthropic_0123456789abcdef"`,
+		`"user:inference"`,
+		"chmod 600 ~/.claude/.credentials.json",
+	} {
+		if !strings.Contains(file, want) {
+			t.Errorf("login file lacks %q:\n%s", want, file)
+		}
+	}
+	for _, secret := range []string{"real-access", "real-refresh"} {
+		if strings.Contains(file, secret) {
+			t.Errorf("login file holds %q:\n%s", secret, file)
+		}
+	}
+}
+
 func TestOnlyAJWTKeepsReadableParts(t *testing.T) {
 	const stub = "clavis_stub_acme_0123456789abcdef"
 	jwt := testJWT(`{"sub":"user"}`, "signature")

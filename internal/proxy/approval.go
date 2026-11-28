@@ -18,10 +18,11 @@ const (
 	promptFailed prompt.Decision = "prompt-failed"
 )
 
-// approve reuses a grant from this run of the daemon, or asks the user.
+// approve reuses a grant from this run of the daemon, or asks the user. A grant covers the secret on
+// every host it is bound to: the host list already says where it may go, so one answer is enough.
 func (p *Proxy) approve(req *http.Request, sec store.Secret) prompt.Decision {
 	// Checked before the dialog lock, so an open dialog never delays a granted secret.
-	grant := sec.Name + " " + store.HostOf(req.URL)
+	grant := sec.Name
 	if _, ok := p.grants.Load(grant); ok {
 		return sessionGrant
 	}

@@ -37,7 +37,7 @@ type Proxy struct {
 	Providers map[string]oauth.Provider                                      // where to refresh each login, by secret name
 
 	dialog  sync.Mutex // one dialog at a time
-	grants  sync.Map   // "secret host" pairs approved until restart
+	grants  sync.Map   // secrets approved until restart, by name
 	refresh sync.Mutex // one token refresh at a time
 }
 
