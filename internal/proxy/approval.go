@@ -54,7 +54,11 @@ func (p *Proxy) ask(req *http.Request, question string) prompt.Decision {
 
 // auditDecision writes a decision to the audit log. It returns an error unless the decision allows the request.
 func (p *Proxy) auditDecision(req *http.Request, secret string, decision prompt.Decision) error {
-	slog.Info("Decision", "secret", secret, "method", req.Method, "host", store.HostOf(req.URL), "decision", decision)
+	level := slog.LevelInfo
+	if decision == sessionGrant {
+		level = slog.LevelDebug // recurs on every request of the session, and the audit table has each one
+	}
+	slog.Log(req.Context(), level, "Decision", "secret", secret, "method", req.Method, "host", store.HostOf(req.URL), "decision", decision)
 	// No audit entry, no secret.
 	err := p.Store.AppendAudit(req.Context(), p.AuditKey, store.AuditEntry{
 		At: time.Now().UTC(), Secret: secret, Method: req.Method, URL: req.URL.String(), Decision: string(decision),

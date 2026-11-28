@@ -14,9 +14,17 @@ const (
 	exitTimeout = 5 // zenity exit code: nobody answered
 )
 
+// zenityEnv is what zenity needs: the display, the session bus and directories GTK reads its settings from,
+// and the locale. The two extras keep the dialog off the accessibility bus, through which any process of the
+// same user could press its buttons; screen readers cannot see it either.
+var zenityEnv = []string{
+	"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS",
+	"HOME", "XDG_CONFIG_HOME", "XDG_DATA_DIRS", "XDG_CURRENT_DESKTOP", "PATH", "LANG", "LC_ALL",
+}
+
 // Ask shows a GNOME dialog. The client's ctx closes it if the client gives up first.
 func Ask(ctx context.Context, r Request) (Decision, error) {
-	out, err := exec.CommandContext(ctx, "zenity", "--question",
+	cmd := exec.CommandContext(ctx, "zenity", "--question",
 		"--title=Clavis",
 		"--text="+r.message(),
 		"--no-markup",
@@ -25,7 +33,9 @@ func Ask(ctx context.Context, r Request) (Decision, error) {
 		"--extra-button="+labelSession,
 		"--default-cancel",
 		"--timeout="+timeoutSeconds,
-	).Output()
+	)
+	cmd.Env = environment(zenityEnv, "NO_AT_BRIDGE=1", "GTK_A11Y=none")
+	out, err := cmd.Output()
 
 	exitCode := exitOK
 	var exit *exec.ExitError

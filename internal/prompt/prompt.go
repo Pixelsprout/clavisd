@@ -1,7 +1,10 @@
 // Package prompt asks the user to approve one use of a secret. Each operating system has its own Ask.
 package prompt
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+)
 
 const (
 	Deny         Decision = "deny"          // the request is blocked
@@ -31,4 +34,17 @@ type Request struct {
 func (r Request) message() string {
 	// A long path must not push the host line out of view.
 	return fmt.Sprintf("%s\n\nHost: %s\nRequest: %s %.200s", r.Question, r.Host, r.Method, r.Path)
+}
+
+// environment is what the dialog tool runs with: the keep variables as clavisd has them, then extra. The rest
+// of clavisd's environment is dropped, so nothing it was started with (LD_PRELOAD, GTK_MODULES) reaches the
+// process that shows the dialog. The host is trusted; this guards against a stray variable, not an attacker.
+func environment(keep []string, extra ...string) []string {
+	env := make([]string, 0, len(keep)+len(extra))
+	for _, name := range keep {
+		if value, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+value)
+		}
+	}
+	return append(env, extra...)
 }

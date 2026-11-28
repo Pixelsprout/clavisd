@@ -16,9 +16,15 @@ const (
 end run`
 )
 
+// osascriptEnv is what osascript needs. The dialog itself comes from the session's WindowServer, not from a
+// variable.
+var osascriptEnv = []string{"HOME", "PATH", "USER", "LANG", "TMPDIR"}
+
 // Ask shows a macOS dialog. The client's ctx closes it if the client gives up first.
 func Ask(ctx context.Context, r Request) (Decision, error) {
-	out, err := exec.CommandContext(ctx, "osascript", "-e", script, r.message()).Output()
+	cmd := exec.CommandContext(ctx, "osascript", "-e", script, r.message())
+	cmd.Env = environment(osascriptEnv)
+	out, err := cmd.Output()
 	if err != nil {
 		return Deny, fmt.Errorf("show dialog: %w", err)
 	}
