@@ -168,7 +168,17 @@ secret only ever leaves the host inside a request you approved.
 
 ## Install
 
-Binaries for Linux and macOS are on the [releases page](https://github.com/reznik99/clavisd/releases), or:
+Binaries for Linux and macOS, amd64 and arm64, are on the
+[releases page](https://github.com/reznik99/clavisd/releases). Their checksums
+are signed with [this PGP key](https://francescogorini.com/keys.txt):
+
+```sh
+curl -s https://francescogorini.com/keys.txt | gpg --import
+gpg --verify checksums.txt.asc checksums.txt
+sha256sum -c checksums.txt --ignore-missing     # macOS: shasum -a 256 -c
+```
+
+Or build from source:
 
 ```sh
 go install github.com/reznik99/clavisd@latest
@@ -179,10 +189,11 @@ go install github.com/reznik99/clavisd@latest
 Linux and macOS, one static binary each. Go 1.27, no cgo.
 
 ```sh
+make                # lint, test, vulncheck, build: what CI runs
 make build          # build into dist/linux and dist/darwin
-make lint
-make test
 ```
+
+Builds are reproducible: `make release` on a tag yields the published binaries.
 
 Runtime dependencies:
 
