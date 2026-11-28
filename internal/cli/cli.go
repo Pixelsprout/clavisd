@@ -25,6 +25,7 @@ import (
 	"golang.org/x/term"
 
 	"clavisd/internal/crypto"
+	"clavisd/internal/harden"
 	"clavisd/internal/oauth"
 	"clavisd/internal/prompt"
 	"clavisd/internal/proxy"
@@ -256,6 +257,8 @@ func (a App) CA(ctx context.Context) error {
 
 // Serve unlocks the database and runs the proxy until it fails.
 func (a App) Serve(ctx context.Context, listen string) error {
+	// Locked before the passphrase is typed, so neither it nor the DBEK can be swapped out.
+	slog.Info(harden.LockMemory())
 	meta, dbek, err := a.unlock(ctx)
 	if err != nil {
 		return fmt.Errorf("unlock database: %w", err)

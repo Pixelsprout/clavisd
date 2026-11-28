@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"clavisd/internal/cli"
+	"clavisd/internal/harden"
 	"clavisd/internal/store"
 )
 
@@ -37,6 +38,10 @@ func main() {
 func run(args []string) (err error) {
 	if len(args) == 0 {
 		return fmt.Errorf("no command\n%s", usage)
+	}
+	// Before anything else: every command but ca and list holds the DBEK at some point.
+	if err := harden.Process(); err != nil {
+		return fmt.Errorf("harden process: %w", err)
 	}
 	flags := flag.NewFlagSet(args[0], flag.ExitOnError)
 	backend := flags.String("backend", "passphrase", "master key backend")
