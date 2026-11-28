@@ -28,6 +28,7 @@ func Ask(ctx context.Context, r Request) (Decision, error) {
 		"--title=Clavis",
 		"--text="+r.message(),
 		"--no-markup",
+		"--icon-name=dialog-password-symbolic", // zenity 3 knows only this spelling; zenity 4 accepts it with a deprecation notice
 		"--ok-label="+labelOnce,
 		"--cancel-label="+labelDeny,
 		"--extra-button="+labelSession,

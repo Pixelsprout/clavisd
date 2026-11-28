@@ -88,6 +88,27 @@ export GH_TOKEN=clavis_stub_github_…           # the stub that import printed
 Run `claude`, `codex` or `gh` as usual. The first request brings up a dialog on
 the host.
 
+## Examples
+
+A request from the VM with a stub in it:
+
+```sh
+curl -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user
+```
+
+The host asks before the real token goes out:
+<!-- screenshot of the prompt: docs/prompt.png -->
+![The approval dialog: Use secret "github"? Host api.github.com, GET /user. Deny, Allow once, Allow until restart.](res/linux-prompt.png)
+Every answer, and every grant reused later, lands in the audit log:
+
+```
+$ clavisd audit list --limit 3
+TIME (UTC)           SECRET  DECISION       METHOD  URL
+2026-11-28 23:08:02  github  session-grant  GET     https://api.github.com/user
+2026-11-28 22:59:50  github  allow-session  GET     https://api.github.com/user
+2026-11-28 22:58:31  github  deny           POST    https://api.github.com/user/keys
+```
+
 ## Commands
 
 ```
