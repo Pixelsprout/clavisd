@@ -1,0 +1,154 @@
+# Clavis
+
+Credential-injecting HTTPS proxy. Your secrets never enter the sandbox.
+
+Run coding agents, `gh`, or any script that talks to an API, in a sandbox
+without giving it a single real API key or login. Each tool holds a
+placeholder. Clavis sits on the host as an HTTPS proxy, spots the placeholder
+on its way out, asks you, and puts the real secret in the request.
+
+There is nothing in the sandbox to exfiltrate. A supply-chain worm like
+Shai-Hulud, which harvested npm, GitHub and cloud credentials from developer
+machines, finds placeholders that work only through the proxy and only for the
+hosts you bound them to.
+
+## Why
+
+Coding agents run arbitrary commands, read every file and talk to the network.
+Putting them in a VM contains the blast radius, until you hand them your 
+GitHub token, sessions, tokens and API Keys, so they can do their job.
+Now a prompt injection or a bad dependency inside the VM has everything. The
+same goes for any sandboxed shell: the `gh` or `aws` CLI in it needs a token,
+and then the token lives in it.
+
+Clavis separates holding a secret from using it. The VM only ever sees a stub
+like `clavis_stub_anthropic_6ee0905cb81412df`. It is useless anywhere but on
+the proxy, and the proxy only fills it for the hosts you bound it to, after a
+prompt on your screen.
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph sandbox["VM or sandbox"]
+        tool["gh · claude · codex<br/>Authorization: Bearer clavis_stub_github_…"]
+    end
+    subgraph host["Host"]
+        clavisd["clavisd<br/>check domain → prompt → inject → audit"]
+    end
+    api["api.github.com"]
+
+    tool -- "HTTPS_PROXY" --> clavisd
+    clavisd -- "Bearer ghp_…" --> api
+    api -. "✓ 200 OK" .-> clavisd
+    tool -- "direct, or a stolen stub" --> api
+    api -. "✗ 401 Unauthorized" .-> tool
+```
+
+- **Interception.** clavisd is a man-in-the-middle proxy with its own CA. The
+  VM trusts that CA and sets `HTTPS_PROXY`. Every TLS connection is opened,
+  inspected and re-encrypted upstream.
+- **Stubs.** A stub is found in any header, inside Basic credentials and in the
+  query string. It is replaced only when the request is HTTPS and goes to a
+  host the secret is bound to. Anywhere else the stub goes out as is.
+- **Prompt.** A native dialog shows the secret, method, host and path with
+  three answers: Deny, Allow once, Allow until restart. zenity on Linux,
+  AppleScript on macOS.
+- **OAuth.** `clavisd login` runs the PKCE flow for a Claude or ChatGPT
+  subscription on the host and writes the tool's own login file with stubs in
+  place of the tokens. The proxy refreshes the login itself.
+
+## Works with
+
+- Any tool that sends a token in a header, in Basic credentials or in the
+  query string: `gh`, `curl`, package registries, webhooks, your own scripts.
+- Claude Code and Codex, through their own login files. Claude Code keeps its
+  claude.ai features, Codex keeps its plan.
+- Not yet the AWS CLI. SigV4 signs each request with the secret key, so a stub
+  swap is not enough. Re-signing in the proxy is on the roadmap.
+
+## Quick start
+
+On the host:
+
+```sh
+clavisd init                                   # passphrase or FIDO2 security key
+clavisd login --name anthropic                 # or: clavisd secret import --name github --hosts api.github.com
+clavisd serve --listen 0.0.0.0:8177
+clavisd ca show > clavis-ca.pem
+```
+
+In the VM, trust `clavis-ca.pem` and point the proxy at the host:
+
+```sh
+export HTTPS_PROXY=http://host.containers.internal:8177
+export GH_TOKEN=clavis_stub_github_…           # the stub that import printed
+```
+
+Run `claude`, `codex` or `gh` as usual. The first request brings up a dialog on
+the host.
+
+## Commands
+
+```
+init            create the database                 [--backend passphrase|fido2]
+login           log in to an OAuth provider         [--name anthropic|openai]
+serve           run the proxy                       [--listen ADDR]
+secret import   store a secret, print its stub      [--name NAME] [--hosts HOST[,HOST...]]
+secret list     show secret metadata
+secret delete   remove a secret                     [--name NAME]
+slot enroll     add a way to unlock                 [--backend passphrase|fido2] [--generate]
+slot list       show the ways to unlock
+slot revoke     remove a way to unlock              [--id ID]
+audit list      print the newest audit log entries  [--limit N]
+audit verify    check the audit log chain
+ca show         print the CA certificate
+```
+
+A flag in brackets is asked for when it is missing and a terminal is attached.
+
+## Security
+
+**Threat model.** The host is trusted. The caller is not: it runs in a VM or a
+container and reaches clavisd over the network. Clavis protects secrets from a
+compromised sandbox. It does not protect against a compromised host, and while a
+session grant is active the sandbox can make any request to the bound host.
+
+**At rest.** Secrets are encrypted with AES-256-GCM under a database key that
+never leaves memory unwrapped. The database key is wrapped by one or more key
+slots, LUKS-style:
+
+- a passphrase, through Argon2id;
+- a FIDO2 security key, through the CTAP2 `hmac-secret` extension and
+  libfido2, with a non-resident credential. User presence or user verification,
+  your choice at enrollment.
+
+Enroll a second key, or generate a recovery passphrase with
+`slot enroll --generate`, and a lost key is not a lost vault. The last slot
+cannot be revoked.
+
+**Audit.** Every decision is appended to an HMAC-chained log with the secret,
+method, URL and outcome. `audit verify` walks the chain and reports the entries
+that fail.
+
+**Process.** Core dumps off, debugger attach denied, private file mode, memory
+locked where the limit allows. The dialog runs with an allow-listed environment
+and the accessibility bus off.
+
+**Not exportable.** There is no command that prints a secret. Once imported, a
+secret only ever leaves the host inside a request you approved.
+
+## Build
+
+Linux and macOS, one static binary each. Go 1.27, no cgo.
+
+```sh
+make build          # build into dist/linux and dist/darwin
+make lint
+make test
+```
+
+Runtime dependencies:
+
+- `zenity` on Linux
+- `fido2-tools` (Fedora) or `libfido2` (Homebrew) for FIDO2 security keys
