@@ -69,6 +69,11 @@ flowchart LR
 
 ## Quick start
 
+Clavis is meant for a sandboxed workstation: tools run in a VM or a container,
+the host keeps the secrets. [Sandbox](https://github.com/reznik99/Sandbox) is a
+working example, a rootless Podman image that trusts the Clavis CA and routes
+its tools through the proxy.
+
 On the host:
 
 ```sh
@@ -173,3 +178,8 @@ Runtime dependencies:
 
 - `zenity` on Linux
 - `fido2-tools` (Fedora) or `libfido2` (Homebrew) for FIDO2 security keys
+
+## License
+
+Copyright © 2026 Francesco Gorini. Clavis is free software under the GNU General
+Public License, version 3. See [LICENSE](LICENSE).

@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/elazarl/goproxy"
 
+	"clavisd/internal/crypto"
 	"clavisd/internal/oauth"
 	"clavisd/internal/prompt"
 	"clavisd/internal/store"
@@ -36,9 +39,11 @@ type Proxy struct {
 	Transport *http.Transport                                                // reaches the real servers; nil uses the host's root CAs
 	Providers map[string]oauth.Provider                                      // where to refresh each login, by secret name
 
-	dialog  sync.Mutex // one dialog at a time
-	grants  sync.Map   // secrets approved until restart, by name
-	refresh sync.Mutex // one token refresh at a time
+	dialog  sync.Mutex                  // one dialog at a time
+	grants  sync.Map                    // secrets approved until restart, by name
+	refresh sync.Mutex                  // one token refresh at a time
+	certs   sync.Mutex                  // guards signed
+	signed  map[string]*tls.Certificate // the certificate of each host clients connected to, signed by the CA
 }
 
 // Handler returns the HTTP proxy that clients connect to.
@@ -50,7 +55,7 @@ func (p *Proxy) Handler() http.Handler {
 		gp.Tr.Proxy = nil
 	}
 	// Every connection is decrypted: a stub can be in any request.
-	mitm := &goproxy.ConnectAction{Action: goproxy.ConnectMitm, TLSConfig: goproxy.TLSConfigFromCA(&p.CA)}
+	mitm := &goproxy.ConnectAction{Action: goproxy.ConnectMitm, TLSConfig: p.tlsConfig}
 	gp.OnRequest().HandleConnectFunc(func(host string, _ *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
 		return mitm, host
 	})
@@ -137,4 +142,26 @@ func blockedResponse(req *http.Request, err error) *http.Response {
 	slog.Log(req.Context(), level, "Request blocked", "method", req.Method, "host", req.URL.Host, "status", status, "error", err)
 	// The client gets the status only. The cause stays in the log.
 	return goproxy.NewResponse(req, goproxy.ContentTypeText, status, "clavis: "+http.StatusText(status)+"\n")
+}
+
+// tlsConfig serves the decrypted connection to host with a certificate for it. One certificate per host
+// lasts the process, short of its expiry.
+func (p *Proxy) tlsConfig(host string, _ *goproxy.ProxyCtx) (*tls.Config, error) {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	p.certs.Lock()
+	defer p.certs.Unlock()
+	cert := p.signed[host]
+	if cert == nil || cert.Leaf.NotAfter.Before(time.Now().Add(time.Hour)) {
+		var err error
+		if cert, err = crypto.SignHost(p.CA, host); err != nil {
+			return nil, fmt.Errorf("sign certificate for %s: %w", host, err)
+		}
+		if p.signed == nil {
+			p.signed = map[string]*tls.Certificate{}
+		}
+		p.signed[host] = cert
+	}
+	return &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12}, nil
 }
