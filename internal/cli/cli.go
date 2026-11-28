@@ -42,6 +42,7 @@ var (
 
 // App runs the clavisd commands. Tests replace the terminal with their own functions.
 type App struct {
+	Version     string                                            // shown at startup
 	DBPath      string                                            // database file
 	Store       *store.Store                                      // open database; every command except Init needs it
 	Providers   map[string]oauth.Provider                         // OAuth providers of the login command, by name
@@ -373,7 +374,7 @@ func (a App) Serve(ctx context.Context, listen string) error {
 		return fmt.Errorf("derive audit key: %w", err)
 	}
 	p := &proxy.Proxy{Store: a.Store, DBEK: dbek, AuditKey: auditKey, CA: ca, Ask: prompt.Ask, Providers: a.Providers}
-	slog.Info("Listening", "addr", listen)
+	slog.Info("Clavis "+a.Version+" listening", "addr", listen)
 	server := &http.Server{Addr: listen, Handler: p.Handler()}
 	if err := server.ListenAndServe(); err != nil {
 		return fmt.Errorf("serve: %w", err)

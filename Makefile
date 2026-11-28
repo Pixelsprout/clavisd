@@ -1,4 +1,5 @@
 DIST := dist
+VERSION := $(shell git describe --tags --always --dirty)
 # One binary per operating system, so a build on one never replaces the binary of the other.
 OSES := darwin linux
 COVERAGE_PROFILE := $(DIST)/coverage.out
@@ -14,7 +15,7 @@ build: $(OSES:%=build-%)
 
 # CGO_ENABLED=0: the binary is the same on whichever machine builds it.
 build-%: | $(DIST)
-	CGO_ENABLED=0 GOOS=$* go build -o $(DIST)/$*/clavisd .
+	CGO_ENABLED=0 GOOS=$* go build -ldflags "-X main.version=$(VERSION)" -o $(DIST)/$*/clavisd .
 
 lint: $(OSES:%=lint-%)
 

@@ -31,6 +31,9 @@ const usage = `usage: clavisd <command> [flags]
 
 A flag in brackets is asked for when it is missing and a terminal is attached.`
 
+// version is set by the Makefile from git describe.
+var version = "dev"
+
 // groups are the commands that take a verb, with their verbs for the error message.
 var groups = map[string]string{
 	"secret": "import, list, delete",
@@ -79,6 +82,7 @@ func run(args []string) (err error) {
 	if err != nil {
 		return fmt.Errorf("set up: %w", err)
 	}
+	app.Version = version
 	ctx := context.Background()
 	commands := map[string]func() error{
 		"init":          func() error { return app.Init(ctx, *backend) },
