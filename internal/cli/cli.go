@@ -159,7 +159,7 @@ func (a App) Revoke(ctx context.Context, id int64) error {
 	}
 	others := slices.DeleteFunc(slices.Clone(slots), func(sl store.Slot) bool { return sl.ID == id })
 	if len(others) == len(slots) {
-		return fmt.Errorf("no slot %d (see slots)", id)
+		return fmt.Errorf("no slot %d (see slot list)", id)
 	}
 	if len(others) == 0 {
 		return errors.New("the last slot cannot be revoked")
@@ -520,7 +520,7 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		slot.Label = device.Name
 		if a.Interactive {
 			// Two keys of one model look the same; a name tells them apart in slots.
-			answer, err := a.Ask("Name for this key, Enter to keep it: ", false)
+			answer, err := a.Ask("(Optional) Name for this key: ", false)
 			if err != nil {
 				return store.Slot{}, fmt.Errorf("read name: %w", err)
 			}
@@ -530,15 +530,15 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		}
 		// The unlock policy is fixed at enrolment: the secret differs with and without the PIN.
 		if device.PIN {
-			choice, err := a.choose("Unlock with", []string{"its PIN and a touch", "a touch only"})
+			choice, err := a.choose("Unlock with", []string{"PIN + touch", "Touch only"})
 			if err != nil {
 				return store.Slot{}, err
 			}
 			slot.PIN = choice == 0
 		} else {
-			say("%s has no PIN: a touch only will unlock it", slot.Label)
+			say("%s has no PIN: touch only will unlock it", slot.Label)
 		}
-		say("%s: enter its PIN if asked, then touch it", slot.Label)
+		say("%s: touch your security key; enter your PIN first if it asks", slot.Label)
 		if slot.Credential, err = fido2.Enroll(ctx, device.Path); err != nil {
 			return store.Slot{}, fmt.Errorf("enroll key: %w", err)
 		}
@@ -585,9 +585,9 @@ func (a App) wrappingKey(ctx context.Context, slot store.Slot) ([]byte, error) {
 		return crypto.KeyFromPassphrase(passphrase, slot.Salt), nil
 	case store.BackendFIDO2:
 		if slot.PIN {
-			say("%s: enter its PIN, then touch it", slot.Label)
+			say("%s: enter your PIN, then touch your security key", slot.Label)
 		} else {
-			say("%s: touch it", slot.Label)
+			say("%s: touch your security key", slot.Label)
 		}
 		secret, err := fido2.HMACSecret(ctx, slot.Credential, slot.Salt, slot.PIN)
 		if err != nil {
