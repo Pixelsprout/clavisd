@@ -16,6 +16,9 @@ import (
 const usage = `usage: clavisd <command> [flags]
 
   init          create the database             [--backend passphrase|fido2]
+  enroll        add a way to unlock             [--backend passphrase|fido2] [--generate]
+  slots         show the ways to unlock
+  revoke        remove a way to unlock           --slot ID
   import        store a secret, print its stub   [--name NAME] [--hosts HOST[,HOST...]]
   list          show secret metadata
   delete        remove a secret                  [--name NAME]
@@ -50,6 +53,8 @@ func run(args []string) (err error) {
 	hosts := flags.String("hosts", "", "comma-separated exact hosts the secret may be sent to")
 	listen := flags.String("listen", "127.0.0.1:8177", "proxy listen address")
 	limit := flags.Int("limit", 50, "number of audit log entries to print")
+	generate := flags.Bool("generate", false, "enroll: make the passphrase and print it once")
+	slot := flags.Int64("slot", 0, "revoke: the slot id, as slots shows it")
 	if err := flags.Parse(args[1:]); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
 	}
@@ -73,6 +78,12 @@ func run(args []string) (err error) {
 	defer func() { err = errors.Join(err, app.Store.Close()) }()
 
 	switch args[0] {
+	case "enroll":
+		err = app.Enroll(ctx, *backend, *generate)
+	case "slots":
+		err = app.Slots(ctx)
+	case "revoke":
+		err = app.Revoke(ctx, *slot)
 	case "import":
 		err = app.Import(ctx, *name, *hosts)
 	case "list":

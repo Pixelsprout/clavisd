@@ -80,8 +80,8 @@ func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 		t.Fatal(err)
 	}
 	f.dbPath = filepath.Join(t.TempDir(), "clavis.db")
-	if err := store.Create(ctx, f.dbPath, store.Meta{
-		Backend: store.BackendPassphrase, KDFSalt: []byte("salt"), WrappedDBEK: []byte("dbek"), CACert: certPEM, CAKey: keyPEM,
+	if err := store.Create(ctx, f.dbPath, store.Meta{CACert: certPEM, CAKey: keyPEM}, store.Slot{
+		Backend: store.BackendPassphrase, Label: "passphrase", Salt: []byte("salt"), WrappedDBEK: []byte("dbek"),
 	}); err != nil {
 		t.Fatal(err)
 	}

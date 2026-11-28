@@ -10,18 +10,16 @@ var (
 	// testKey stands in for the DBEK and the audit key.
 	testKey = make([]byte, 32)
 
-	// testMeta has placeholder bytes: no test here decrypts it.
-	testMeta = Meta{
-		Backend: BackendPassphrase, KDFSalt: []byte("salt"), WrappedDBEK: []byte("dbek"),
-		CACert: []byte("cert"), CAKey: []byte("key"),
-	}
+	// testMeta and testSlot have placeholder bytes: no test here decrypts them.
+	testMeta = Meta{CACert: []byte("cert"), CAKey: []byte("key")}
+	testSlot = Slot{Backend: BackendPassphrase, Label: "passphrase", Salt: []byte("salt"), WrappedDBEK: []byte("dbek")}
 )
 
 // newStore returns an open, empty database in a temporary directory.
 func newStore(t *testing.T) *Store {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "clavis.db")
-	if err := Create(t.Context(), path, testMeta); err != nil {
+	if err := Create(t.Context(), path, testMeta, testSlot); err != nil {
 		t.Fatal(err)
 	}
 	s, err := Open(path)
@@ -56,10 +54,10 @@ func onlySecret(t *testing.T, s *Store) Secret {
 
 func TestCreateRefusesAnExistingDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "clavis.db")
-	if err := Create(t.Context(), path, testMeta); err != nil {
+	if err := Create(t.Context(), path, testMeta, testSlot); err != nil {
 		t.Fatal(err)
 	}
-	if err := Create(t.Context(), path, testMeta); err == nil {
+	if err := Create(t.Context(), path, testMeta, testSlot); err == nil {
 		t.Fatal("second Create overwrote the database")
 	}
 }
@@ -151,5 +149,27 @@ func TestLoginNeverReplacesAnImportedSecret(t *testing.T) {
 	value, err := onlySecret(t, s).Decrypt(testKey)
 	if err != nil || string(value) != "api-key" {
 		t.Fatalf("imported secret = %q, %v", value, err)
+	}
+}
+
+func TestSlotsKeepTheLastOne(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	id, err := s.AddSlot(ctx, Slot{Backend: BackendFIDO2, Label: "blue key", Salt: []byte("s2"), Credential: []byte("c2"), WrappedDBEK: []byte("w2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slots, err := s.Slots(ctx)
+	if err != nil || len(slots) != 2 || slots[1].ID != id || slots[1].Label != "blue key" || string(slots[0].Credential) != "" {
+		t.Fatalf("Slots = %+v, %v", slots, err)
+	}
+	if err := s.DeleteSlot(ctx, slots[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteSlot(ctx, id); err == nil {
+		t.Fatal("the last slot was deleted")
+	}
+	if err := s.DeleteSlot(ctx, 99); err == nil {
+		t.Fatal("a missing slot was deleted")
 	}
 }

@@ -235,9 +235,10 @@ func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 		}
 	})
 	app.Store = st
-	meta, dbek, err := app.unlock(ctx)
-	if err != nil || len(dbek) != crypto.KeySize || meta.Backend != store.BackendFIDO2 || string(meta.Credential) != "cred-1" {
-		t.Fatalf("unlock: %+v, %d-byte DBEK, %v", meta, len(dbek), err)
+	_, dbek, err := app.unlock(ctx)
+	slots, _ := st.Slots(ctx)
+	if err != nil || len(dbek) != crypto.KeySize || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || string(slots[0].Credential) != "cred-1" {
+		t.Fatalf("unlock: %+v, %d-byte DBEK, %v", slots, len(dbek), err)
 	}
 	fakeFIDO2(t, "key-B")
 	if _, _, err := app.unlock(ctx); err == nil {
@@ -272,13 +273,14 @@ func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
 	ctx := t.Context()
 	fakeFIDO2(t, "key-A")
 	// init with no backend picks fido2 from the menu; two keys listed, the second is chosen.
-	q := &answers{queue: []string{"2", "2"}}
+	q := &answers{queue: []string{"2", "2", ""}}
 	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), Ask: q.ask, Out: &bytes.Buffer{}, Interactive: true}
 	twoKeys(t)
 	if err := app.Init(ctx, ""); err != nil {
 		t.Fatal(err)
 	}
-	if len(q.labels) != 2 || !strings.Contains(q.labels[0], "1) a passphrase") || !strings.Contains(q.labels[1], "2) /dev/hidraw10") {
+	if len(q.labels) != 3 || !strings.Contains(q.labels[0], "1) a passphrase") || !strings.Contains(q.labels[1], "2) /dev/hidraw10") ||
+		!strings.Contains(q.labels[2], "Name for this key [") {
 		t.Fatalf("menus shown: %q", q.labels)
 	}
 	st, err := store.Open(app.DBPath)
@@ -291,9 +293,9 @@ func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
 		}
 	})
 	app.Store = st
-	meta, err := st.GetMeta(ctx)
-	if err != nil || meta.Backend != store.BackendFIDO2 {
-		t.Fatalf("meta = %+v, %v", meta, err)
+	slots, err := st.Slots(ctx)
+	if err != nil || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || slots[0].Label != "vendor=0x20a0, product=0x42b2 (Nitrokey 3)" {
+		t.Fatalf("slots = %+v, %v", slots, err)
 	}
 
 	// import with nothing on the command line asks for name and hosts.
@@ -325,5 +327,75 @@ func twoKeys(t *testing.T) {
 	script := "#!/bin/sh\necho '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'\necho '/dev/hidraw10: vendor=0x20a0, product=0x42b2 (Nitrokey 3)'\n"
 	if err := os.WriteFile(filepath.Join(dir, "fido2-token"), []byte(script), 0o700); err != nil { //nolint:gosec // test tool
 		t.Fatal(err)
+	}
+}
+
+func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
+	ctx := t.Context()
+	passphrase := "correct horse"
+	var out bytes.Buffer
+	app := App{
+		DBPath: filepath.Join(t.TempDir(), "clavis.db"),
+		Ask:    func(string, bool) ([]byte, error) { return []byte(passphrase), nil },
+		Out:    &out,
+	}
+	if err := app.Init(ctx, "passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(app.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	app.Store = st
+
+	// A key is enrolled with the passphrase as proof; from then on the key opens the database alone.
+	fakeFIDO2(t, "key-A")
+	if err := app.Enroll(ctx, "fido2", false); err != nil {
+		t.Fatal(err)
+	}
+	app.Ask = func(string, bool) ([]byte, error) {
+		t.Fatal("asked for the passphrase with a key plugged in")
+		return nil, nil
+	}
+	if _, _, err := app.unlock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Enroll(ctx, "passphrase", false); err == nil || !strings.Contains(err.Error(), "exists already") {
+		t.Fatalf("second passphrase slot: %v", err)
+	}
+
+	// Revoking the passphrase slot needs the key; revoking the last slot is refused.
+	if err := app.Revoke(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Revoke(ctx, 2); err == nil || !strings.Contains(err.Error(), "last slot") {
+		t.Fatalf("revoke last: %v", err)
+	}
+	if err := app.Revoke(ctx, 7); err == nil || !strings.Contains(err.Error(), "no slot 7") {
+		t.Fatalf("revoke missing: %v", err)
+	}
+
+	// A generated recovery passphrase is printed once and opens the database when the key is gone.
+	out.Reset()
+	if err := app.Enroll(ctx, "passphrase", true); err != nil {
+		t.Fatal(err)
+	}
+	recovery := regexp.MustCompile(`\n  ([A-Z2-7]{26})\n`).FindStringSubmatch(out.String())
+	if recovery == nil {
+		t.Fatalf("no recovery passphrase printed:\n%s", out.String())
+	}
+	t.Setenv("PATH", t.TempDir()) // no fido2 tools: the key slot fails and the passphrase is asked
+	app.Ask = func(string, bool) ([]byte, error) { return []byte(recovery[1]), nil }
+	if _, dbek, err := app.unlock(ctx); err != nil || len(dbek) != crypto.KeySize {
+		t.Fatalf("unlock with the recovery passphrase: %v", err)
+	}
+	out.Reset()
+	if err := app.Slots(ctx); err != nil || !strings.Contains(out.String(), "fido2") || !strings.Contains(out.String(), "passphrase") {
+		t.Fatalf("Slots printed %q, %v", out.String(), err)
 	}
 }

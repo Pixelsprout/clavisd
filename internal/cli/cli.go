@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -66,160 +67,99 @@ func Default() (App, error) {
 	}, nil
 }
 
-// fill returns the flag's value, or asks for it when a terminal is attached. Without one, a missing flag
-// is an error, so a script fails instead of hanging on a prompt.
-func (a App) fill(value, flag, label string) (string, error) {
-	if value != "" {
-		return value, nil
-	}
-	if !a.Interactive {
-		return "", fmt.Errorf("missing --%s", flag)
-	}
-	answer, err := a.Ask(label+": ", false)
-	if err != nil {
-		return "", fmt.Errorf("read %s: %w", flag, err)
-	}
-	if value = strings.TrimSpace(string(answer)); value == "" {
-		return "", fmt.Errorf("missing --%s", flag)
-	}
-	return value, nil
-}
-
-// choose asks the user to pick one of options by number, on the terminal. The first is the default.
-func (a App) choose(label string, options []string) (int, error) {
-	if len(options) == 1 {
-		return 0, nil
-	}
-	if !a.Interactive {
-		return 0, fmt.Errorf("%s: %d choices and no terminal to ask on", label, len(options))
-	}
-	var menu strings.Builder
-	menu.WriteString(label + "\n")
-	for i, option := range options {
-		fmt.Fprintf(&menu, "  %d) %s\n", i+1, option)
-	}
-	menu.WriteString("Choice [1]: ")
-	answer, err := a.Ask(menu.String(), false)
-	if err != nil {
-		return 0, fmt.Errorf("read choice: %w", err)
-	}
-	text := strings.TrimSpace(string(answer))
-	if text == "" {
-		return 0, nil
-	}
-	n, err := strconv.Atoi(text)
-	if err != nil || n < 1 || n > len(options) {
-		return 0, fmt.Errorf("choice %q is not between 1 and %d", text, len(options))
-	}
-	return n - 1, nil
-}
-
-// Init creates the database, with a new DBEK and a new interception CA. The backend decides what wraps
-// the DBEK: a passphrase, or a FIDO2 key.
+// Init creates the database: a new DBEK, a new interception CA, and the first slot.
 func (a App) Init(ctx context.Context, backend string) error {
-	// Checked again by store.Create; this only saves typing a passphrase for nothing.
+	// Checked again by store.Create; this only saves asking for a factor for nothing.
 	if _, err := os.Stat(a.DBPath); err == nil {
 		return fmt.Errorf("database %s already exists", a.DBPath)
 	}
-	if backend == "" {
-		choice, err := a.choose("What wraps the master key?",
-			[]string{"a passphrase", "a FIDO2 security key, with its PIN and a touch"})
-		if err != nil {
-			return err
-		}
-		backend = string([]store.Backend{store.BackendPassphrase, store.BackendFIDO2}[choice])
-	}
-	meta := store.Meta{Backend: store.Backend(backend)}
-	kek, err := a.newWrappingKey(ctx, &meta)
-	if err != nil {
-		return err
-	}
-	defer clear(kek)
 	dbek, err := crypto.RandomBytes(crypto.KeySize)
 	if err != nil {
 		return fmt.Errorf("generate DBEK: %w", err)
 	}
-	if meta.WrappedDBEK, err = crypto.Seal(kek, dbek, aadDBEK); err != nil {
-		return fmt.Errorf("wrap DBEK: %w", err)
+	slot, err := a.newSlot(ctx, backend, false, dbek, nil)
+	if err != nil {
+		return err
 	}
 	caCert, caKey, err := crypto.GenerateCA()
 	if err != nil {
 		return fmt.Errorf("generate CA: %w", err)
 	}
-	meta.CACert = caCert
-	if meta.CAKey, err = crypto.Seal(dbek, caKey, aadCAKey); err != nil {
+	sealedKey, err := crypto.Seal(dbek, caKey, aadCAKey)
+	if err != nil {
 		return fmt.Errorf("seal CA key: %w", err)
 	}
-	if err := store.Create(ctx, a.DBPath, meta); err != nil {
+	if err := store.Create(ctx, a.DBPath, store.Meta{CACert: caCert, CAKey: sealedKey}, slot); err != nil {
 		return fmt.Errorf("create database: %w", err)
 	}
 	return nil
 }
 
-// newWrappingKey derives the new key that wraps the DBEK of a new database and records in meta what wrappingKey
-// will need: the Argon2 salt for a passphrase, the credential id and hmac salt for a FIDO2 key.
-func (a App) newWrappingKey(ctx context.Context, meta *store.Meta) ([]byte, error) {
-	switch meta.Backend {
-	case store.BackendPassphrase:
-		passphrase, err := a.Ask("New passphrase: ", true)
-		if err != nil {
-			return nil, fmt.Errorf("read passphrase: %w", err)
-		}
-		repeat, err := a.Ask("Repeat passphrase: ", true)
-		if err != nil {
-			return nil, fmt.Errorf("read passphrase: %w", err)
-		}
-		if len(passphrase) == 0 || !bytes.Equal(passphrase, repeat) {
-			return nil, errors.New("passphrases are empty or do not match")
-		}
-		if meta.KDFSalt, err = crypto.RandomBytes(16); err != nil {
-			return nil, fmt.Errorf("generate salt: %w", err)
-		}
-		return crypto.KeyFromPassphrase(passphrase, meta.KDFSalt), nil
-	case store.BackendFIDO2:
-		devices, err := fido2.ListDevices(ctx)
-		if err != nil {
-			return nil, err
-		}
-		names := make([]string, 0, len(devices))
-		for _, d := range devices {
-			names = append(names, d.Path+"  "+d.Description)
-		}
-		choice, err := a.choose("Which key?", names)
-		if err != nil {
-			return nil, err
-		}
-		if meta.Credential, err = fido2.Enroll(ctx, devices[choice].Path); err != nil {
-			return nil, fmt.Errorf("enroll key: %w", err)
-		}
-		if meta.KDFSalt, err = crypto.RandomBytes(fido2.SaltSize); err != nil {
-			return nil, fmt.Errorf("generate salt: %w", err)
-		}
-		return a.wrappingKey(ctx, *meta)
-	default:
-		return nil, fmt.Errorf("unknown backend %q (valid: %s, %s)", meta.Backend, store.BackendPassphrase, store.BackendFIDO2)
+// Enroll adds a slot: the DBEK wrapped under one more factor, which then opens the database too.
+func (a App) Enroll(ctx context.Context, backend string, generate bool) error {
+	slots, err := a.Store.Slots(ctx)
+	if err != nil {
+		return fmt.Errorf("load slots: %w", err)
 	}
+	_, dbek, err := a.unlockWith(ctx, slots)
+	if err != nil {
+		return err
+	}
+	slot, err := a.newSlot(ctx, backend, generate, dbek, slots)
+	if err != nil {
+		return err
+	}
+	id, err := a.Store.AddSlot(ctx, slot)
+	if err != nil {
+		return fmt.Errorf("store slot: %w", err)
+	}
+	if _, err := fmt.Fprintf(a.Out, "Enrolled slot %d: %s\n", id, slot.Label); err != nil {
+		return fmt.Errorf("print slot: %w", err)
+	}
+	return nil
 }
 
-// wrappingKey derives the key that wraps the DBEK from what meta recorded, asking the user or the key.
-func (a App) wrappingKey(ctx context.Context, meta store.Meta) ([]byte, error) {
-	switch meta.Backend {
-	case store.BackendPassphrase:
-		passphrase, err := a.Ask("Passphrase: ", true)
-		if err != nil {
-			return nil, fmt.Errorf("read passphrase: %w", err)
-		}
-		return crypto.KeyFromPassphrase(passphrase, meta.KDFSalt), nil
-	case store.BackendFIDO2:
-		secret, err := fido2.HMACSecret(ctx, meta.Credential, meta.KDFSalt)
-		if err != nil {
-			return nil, fmt.Errorf("ask key: %w", err)
-		}
-		defer clear(secret)
-		return crypto.SubKey(secret, "dbek")
-	default:
-		return nil, fmt.Errorf("unknown backend %q", meta.Backend)
+// Slots prints the slots as a table.
+func (a App) Slots(ctx context.Context) error {
+	slots, err := a.Store.Slots(ctx)
+	if err != nil {
+		return fmt.Errorf("load slots: %w", err)
 	}
+	table := tabwriter.NewWriter(a.Out, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(table, "ID\tBACKEND\tLABEL\tCREATED (UTC)"); err != nil {
+		return fmt.Errorf("print header: %w", err)
+	}
+	for _, sl := range slots {
+		if _, err := fmt.Fprintf(table, "%d\t%s\t%s\t%s\n", sl.ID, sl.Backend, sl.Label, sl.CreatedAt); err != nil {
+			return fmt.Errorf("print slot: %w", err)
+		}
+	}
+	if err := table.Flush(); err != nil {
+		return fmt.Errorf("print table: %w", err)
+	}
+	return nil
+}
+
+// Revoke removes a slot once another slot has opened the database, which proves it stays openable.
+func (a App) Revoke(ctx context.Context, id int64) error {
+	slots, err := a.Store.Slots(ctx)
+	if err != nil {
+		return fmt.Errorf("load slots: %w", err)
+	}
+	others := slices.DeleteFunc(slices.Clone(slots), func(sl store.Slot) bool { return sl.ID == id })
+	if len(others) == len(slots) {
+		return fmt.Errorf("no slot %d (see slots)", id)
+	}
+	if len(others) == 0 {
+		return errors.New("the last slot cannot be revoked")
+	}
+	if _, _, err := a.unlockWith(ctx, others); err != nil {
+		return err
+	}
+	if err := a.Store.DeleteSlot(ctx, id); err != nil {
+		return fmt.Errorf("revoke slot %d: %w", id, err)
+	}
+	return nil
 }
 
 // Import stores a secret and prints the stub to use in its place.
@@ -454,6 +394,170 @@ func (a App) Audit(ctx context.Context) error {
 	return fmt.Errorf("%d of %d entries fail the chain check", len(failed), count)
 }
 
+// --- helpers ---
+
+// fill returns the flag's value, or asks for it when a terminal is attached. Without one, a missing flag
+// is an error, so a script fails instead of hanging on a prompt.
+func (a App) fill(value, flag, label string) (string, error) {
+	if value != "" {
+		return value, nil
+	}
+	if !a.Interactive {
+		return "", fmt.Errorf("missing --%s", flag)
+	}
+	answer, err := a.Ask(label+": ", false)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", flag, err)
+	}
+	if value = strings.TrimSpace(string(answer)); value == "" {
+		return "", fmt.Errorf("missing --%s", flag)
+	}
+	return value, nil
+}
+
+// choose asks the user to pick one of options by number, on the terminal. The first is the default.
+func (a App) choose(label string, options []string) (int, error) {
+	if len(options) == 1 {
+		return 0, nil
+	}
+	if !a.Interactive {
+		return 0, fmt.Errorf("%s: %d choices and no terminal to ask on", label, len(options))
+	}
+	var menu strings.Builder
+	menu.WriteString(label + "\n")
+	for i, option := range options {
+		fmt.Fprintf(&menu, "  %d) %s\n", i+1, option)
+	}
+	menu.WriteString("Choice [1]: ")
+	answer, err := a.Ask(menu.String(), false)
+	if err != nil {
+		return 0, fmt.Errorf("read choice: %w", err)
+	}
+	text := strings.TrimSpace(string(answer))
+	if text == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(text)
+	if err != nil || n < 1 || n > len(options) {
+		return 0, fmt.Errorf("choice %q is not between 1 and %d", text, len(options))
+	}
+	return n - 1, nil
+}
+
+// newSlot wraps dbek under a new factor of the given backend, asked from the user or enrolled on a key.
+// generate makes the passphrase instead of asking for it, and prints it once.
+func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []byte, existing []store.Slot) (store.Slot, error) {
+	if backend == "" {
+		choice, err := a.choose("What wraps the master key?",
+			[]string{"a passphrase", "a FIDO2 security key, with its PIN and a touch"})
+		if err != nil {
+			return store.Slot{}, err
+		}
+		backend = string([]store.Backend{store.BackendPassphrase, store.BackendFIDO2}[choice])
+	}
+	slot := store.Slot{Backend: store.Backend(backend)}
+	var kek []byte
+	var err error
+	switch slot.Backend {
+	case store.BackendPassphrase:
+		if slices.ContainsFunc(existing, func(sl store.Slot) bool { return sl.Backend == store.BackendPassphrase }) {
+			return store.Slot{}, errors.New("a passphrase slot exists already")
+		}
+		var passphrase []byte
+		if generate {
+			// 26 characters of base32, 130 bits: the backup for a user with one key.
+			passphrase = []byte(rand.Text())
+			if _, err := fmt.Fprintf(a.Out, "Recovery passphrase, shown once:\n\n  %s\n\n", passphrase); err != nil {
+				return store.Slot{}, fmt.Errorf("print passphrase: %w", err)
+			}
+		} else if passphrase, err = a.newPassphrase(); err != nil {
+			return store.Slot{}, err
+		}
+		slot.Label = "passphrase"
+		if slot.Salt, err = crypto.RandomBytes(16); err != nil {
+			return store.Slot{}, fmt.Errorf("generate salt: %w", err)
+		}
+		kek = crypto.KeyFromPassphrase(passphrase, slot.Salt)
+	case store.BackendFIDO2:
+		devices, err := fido2.ListDevices(ctx)
+		if err != nil {
+			return store.Slot{}, err
+		}
+		names := make([]string, 0, len(devices))
+		for _, d := range devices {
+			names = append(names, d.Path+"  "+d.Description)
+		}
+		choice, err := a.choose("Which key?", names)
+		if err != nil {
+			return store.Slot{}, err
+		}
+		slot.Label = devices[choice].Description
+		if a.Interactive {
+			// Two keys of one model look the same; a name tells them apart in slots.
+			answer, err := a.Ask("Name for this key ["+slot.Label+"]: ", false)
+			if err != nil {
+				return store.Slot{}, fmt.Errorf("read name: %w", err)
+			}
+			if name := strings.TrimSpace(string(answer)); name != "" {
+				slot.Label = name
+			}
+		}
+		if slot.Credential, err = fido2.Enroll(ctx, devices[choice].Path); err != nil {
+			return store.Slot{}, fmt.Errorf("enroll key: %w", err)
+		}
+		if slot.Salt, err = crypto.RandomBytes(fido2.SaltSize); err != nil {
+			return store.Slot{}, fmt.Errorf("generate salt: %w", err)
+		}
+		if kek, err = a.wrappingKey(ctx, slot); err != nil {
+			return store.Slot{}, err
+		}
+	default:
+		return store.Slot{}, fmt.Errorf("unknown backend %q (valid: %s, %s)", backend, store.BackendPassphrase, store.BackendFIDO2)
+	}
+	defer clear(kek)
+	if slot.WrappedDBEK, err = crypto.Seal(kek, dbek, aadDBEK); err != nil {
+		return store.Slot{}, fmt.Errorf("wrap DBEK: %w", err)
+	}
+	return slot, nil
+}
+
+// newPassphrase asks for a passphrase twice.
+func (a App) newPassphrase() ([]byte, error) {
+	passphrase, err := a.Ask("New passphrase: ", true)
+	if err != nil {
+		return nil, fmt.Errorf("read passphrase: %w", err)
+	}
+	repeat, err := a.Ask("Repeat passphrase: ", true)
+	if err != nil {
+		return nil, fmt.Errorf("read passphrase: %w", err)
+	}
+	if len(passphrase) == 0 || !bytes.Equal(passphrase, repeat) {
+		return nil, errors.New("passphrases are empty or do not match")
+	}
+	return passphrase, nil
+}
+
+// wrappingKey rebuilds the key that wraps the DBEK of a slot, asking the user or the key.
+func (a App) wrappingKey(ctx context.Context, slot store.Slot) ([]byte, error) {
+	switch slot.Backend {
+	case store.BackendPassphrase:
+		passphrase, err := a.Ask("Passphrase: ", true)
+		if err != nil {
+			return nil, fmt.Errorf("read passphrase: %w", err)
+		}
+		return crypto.KeyFromPassphrase(passphrase, slot.Salt), nil
+	case store.BackendFIDO2:
+		secret, err := fido2.HMACSecret(ctx, slot.Credential, slot.Salt)
+		if err != nil {
+			return nil, fmt.Errorf("ask key: %w", err)
+		}
+		defer clear(secret)
+		return crypto.SubKey(secret, "dbek")
+	default:
+		return nil, fmt.Errorf("unknown backend %q", slot.Backend)
+	}
+}
+
 // printEntries prints audit entries as a table.
 func (a App) printEntries(entries []store.AuditEntry) error {
 	table := tabwriter.NewWriter(a.Out, 0, 0, 2, ' ', 0)
@@ -472,22 +576,43 @@ func (a App) printEntries(entries []store.AuditEntry) error {
 	return nil
 }
 
-// unlock asks the backend for its key and returns the settings and the DBEK.
+// unlock opens the database with any slot and returns the settings and the DBEK.
 func (a App) unlock(ctx context.Context) (store.Meta, []byte, error) {
+	slots, err := a.Store.Slots(ctx)
+	if err != nil {
+		return store.Meta{}, nil, fmt.Errorf("load slots: %w", err)
+	}
+	return a.unlockWith(ctx, slots)
+}
+
+// unlockWith tries the FIDO2 slots first, which need no typing and are skipped when no key answers, then
+// the passphrase slot.
+func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []byte, error) {
 	meta, err := a.Store.GetMeta(ctx)
 	if err != nil {
 		return store.Meta{}, nil, fmt.Errorf("load meta: %w", err)
 	}
-	kek, err := a.wrappingKey(ctx, meta)
-	if err != nil {
-		return store.Meta{}, nil, err
+	var failures []error
+	for _, backend := range []store.Backend{store.BackendFIDO2, store.BackendPassphrase} {
+		for _, slot := range slots {
+			if slot.Backend != backend {
+				continue
+			}
+			kek, err := a.wrappingKey(ctx, slot)
+			if err != nil {
+				failures = append(failures, fmt.Errorf("slot %d (%s): %w", slot.ID, slot.Label, err))
+				continue
+			}
+			dbek, err := crypto.Open(kek, slot.WrappedDBEK, aadDBEK)
+			clear(kek)
+			if err != nil {
+				failures = append(failures, fmt.Errorf("slot %d (%s): wrong passphrase or key", slot.ID, slot.Label))
+				continue
+			}
+			return meta, dbek, nil
+		}
 	}
-	defer clear(kek)
-	dbek, err := crypto.Open(kek, meta.WrappedDBEK, aadDBEK)
-	if err != nil {
-		return store.Meta{}, nil, fmt.Errorf("unwrap DBEK (wrong passphrase or key?): %w", err)
-	}
-	return meta, dbek, nil
+	return store.Meta{}, nil, fmt.Errorf("unlock: %w", errors.Join(failures...))
 }
 
 // readTTY reads one line from the terminal, so stdin stays free for a piped secret. A hidden line is not shown.

@@ -148,10 +148,9 @@ func BenchmarkHandle(b *testing.B) {
 				ctx := b.Context()
 				path := filepath.Join(b.TempDir(), "clavis.db")
 				meta := store.Meta{
-					Backend: store.BackendPassphrase, KDFSalt: []byte("salt"), WrappedDBEK: []byte("dbek"),
 					CACert: []byte("cert"), CAKey: []byte("key"),
 				}
-				if err := store.Create(ctx, path, meta); err != nil {
+				if err := store.Create(ctx, path, meta, store.Slot{Backend: store.BackendPassphrase, Label: "passphrase", Salt: []byte("salt"), WrappedDBEK: []byte("dbek")}); err != nil {
 					b.Fatal(err)
 				}
 				st, err := store.Open(path)

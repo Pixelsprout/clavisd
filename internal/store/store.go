@@ -35,12 +35,17 @@ const (
 	// schema is applied once, by Create.
 	schema = `
 CREATE TABLE meta (
+	ca_cert BLOB NOT NULL,
+	ca_key  BLOB NOT NULL
+);
+CREATE TABLE slots (
+	id           INTEGER PRIMARY KEY AUTOINCREMENT,
 	backend      TEXT NOT NULL,
-	kdf_salt     BLOB NOT NULL,
+	label        TEXT NOT NULL,
+	salt         BLOB NOT NULL,
+	credential   BLOB NOT NULL,
 	wrapped_dbek BLOB NOT NULL,
-	ca_cert      BLOB NOT NULL,
-	ca_key       BLOB NOT NULL,
-	credential   BLOB NOT NULL DEFAULT X''
+	created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE secrets (
 	name       TEXT PRIMARY KEY,
@@ -74,14 +79,22 @@ type Backend string
 // Kind tells an imported secret from an OAuth token, so a login can never replace an imported secret.
 type Kind string
 
-// Meta is the single row of settings and wrapped keys.
+// Meta is the single row of settings.
 type Meta struct {
-	Backend     Backend // how the master key is obtained
-	KDFSalt     []byte  // salt for the key derivation: Argon2 for a passphrase, hmac-secret for a FIDO2 key
-	WrappedDBEK []byte  // database key, sealed with the master key
-	CACert      []byte  // interception CA certificate, PEM
-	CAKey       []byte  // interception CA key, PEM, sealed with the DBEK
+	CACert []byte // interception CA certificate, PEM
+	CAKey  []byte // interception CA key, PEM, sealed with the DBEK
+}
+
+// Slot is one way to unlock the database: the DBEK wrapped under the key of one factor. Any slot opens
+// the database; a second one is the backup.
+type Slot struct {
+	ID          int64
+	Backend     Backend // how the wrapping key is obtained
+	Label       string  // what the user called the factor
+	Salt        []byte  // for the key derivation: Argon2 for a passphrase, hmac-secret for a FIDO2 key
 	Credential  []byte  // FIDO2 credential id; empty for a passphrase
+	WrappedDBEK []byte  // database key, sealed with the wrapping key
+	CreatedAt   string  // UTC, set by SQLite
 }
 
 // Secret is one stored credential. Its value stays sealed until Decrypt.
@@ -118,8 +131,8 @@ func HostOf(u *url.URL) string {
 	return host
 }
 
-// Create makes a new database that holds m. It fails if the file exists.
-func Create(ctx context.Context, path string, m Meta) (err error) {
+// Create makes a new database that holds m and its first slot. It fails if the file exists.
+func Create(ctx context.Context, path string, m Meta, first Slot) (err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create database directory: %w", err)
 	}
@@ -139,15 +152,11 @@ func Create(ctx context.Context, path string, m Meta) (err error) {
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("create schema: %w", err)
 	}
-	// A nil slice would bind as NULL; the column is NOT NULL so that every row is readable the same way.
-	credential := m.Credential
-	if credential == nil {
-		credential = []byte{}
-	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO meta VALUES (?, ?, ?, ?, ?, ?)`,
-		m.Backend, m.KDFSalt, m.WrappedDBEK, m.CACert, m.CAKey, credential)
-	if err != nil {
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO meta VALUES (?, ?)`, m.CACert, m.CAKey); err != nil {
 		return fmt.Errorf("insert meta: %w", err)
+	}
+	if _, err := s.AddSlot(ctx, first); err != nil {
+		return fmt.Errorf("insert first slot: %w", err)
 	}
 	return nil
 }
@@ -172,15 +181,68 @@ func (s *Store) Close() error {
 	return nil
 }
 
-// GetMeta returns the settings and wrapped keys.
+// GetMeta returns the settings.
 func (s *Store) GetMeta(ctx context.Context) (Meta, error) {
 	var m Meta
-	err := s.db.QueryRowContext(ctx, `SELECT backend, kdf_salt, wrapped_dbek, ca_cert, ca_key, credential FROM meta`).
-		Scan(&m.Backend, &m.KDFSalt, &m.WrappedDBEK, &m.CACert, &m.CAKey, &m.Credential)
+	err := s.db.QueryRowContext(ctx, `SELECT ca_cert, ca_key FROM meta`).Scan(&m.CACert, &m.CAKey)
 	if err != nil {
 		return Meta{}, fmt.Errorf("read meta: %w", err)
 	}
 	return m, nil
+}
+
+// Slots returns every slot, oldest first.
+func (s *Store) Slots(ctx context.Context) (slots []Slot, err error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, backend, label, salt, credential, wrapped_dbek, created_at FROM slots ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("query slots: %w", err)
+	}
+	defer func() { err = errors.Join(err, rows.Close()) }()
+	for rows.Next() {
+		var sl Slot
+		if err := rows.Scan(&sl.ID, &sl.Backend, &sl.Label, &sl.Salt, &sl.Credential, &sl.WrappedDBEK, &sl.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan slot: %w", err)
+		}
+		slots = append(slots, sl)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read slots: %w", err)
+	}
+	return slots, nil
+}
+
+// AddSlot stores a slot and returns its id.
+func (s *Store) AddSlot(ctx context.Context, sl Slot) (int64, error) {
+	// A nil slice would bind as NULL, and the column is NOT NULL.
+	if sl.Credential == nil {
+		sl.Credential = []byte{}
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO slots (backend, label, salt, credential, wrapped_dbek) VALUES (?, ?, ?, ?, ?)`,
+		sl.Backend, sl.Label, sl.Salt, sl.Credential, sl.WrappedDBEK)
+	if err != nil {
+		return 0, fmt.Errorf("insert slot: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("slot id: %w", err)
+	}
+	return id, nil
+}
+
+// DeleteSlot removes a slot. The last slot stays: without it the database could never be opened again.
+func (s *Store) DeleteSlot(ctx context.Context, id int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM slots WHERE id = ? AND (SELECT COUNT(*) FROM slots) > 1`, id)
+	if err != nil {
+		return fmt.Errorf("delete slot: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("count deleted slots: %w", err)
+	} else if n == 0 {
+		return fmt.Errorf("slot %d is missing or the last one", id)
+	}
+	return nil
 }
 
 // AddSecret stores a new secret and returns its stub. It fails if the name is taken.
