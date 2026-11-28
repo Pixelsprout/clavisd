@@ -146,6 +146,17 @@ func (a App) Revoke(ctx context.Context, id int64) error {
 	if err != nil {
 		return fmt.Errorf("load slots: %w", err)
 	}
+	if id == 0 {
+		names := make([]string, 0, len(slots))
+		for _, sl := range slots {
+			names = append(names, fmt.Sprintf("%d  %s  %s", sl.ID, sl.Backend, sl.Label))
+		}
+		choice, err := a.choose("Which slot?", names)
+		if err != nil {
+			return err
+		}
+		id = slots[choice].ID
+	}
 	others := slices.DeleteFunc(slices.Clone(slots), func(sl store.Slot) bool { return sl.ID == id })
 	if len(others) == len(slots) {
 		return fmt.Errorf("no slot %d (see slots)", id)
@@ -305,9 +316,23 @@ func (a App) Login(ctx context.Context, name string) error {
 
 // Delete removes a secret. Its stub stops working.
 func (a App) Delete(ctx context.Context, name string) error {
-	name, err := a.fill(name, "name", "Secret name")
-	if err != nil {
-		return err
+	if name == "" {
+		secrets, err := a.Store.ListSecrets(ctx)
+		if err != nil {
+			return fmt.Errorf("list secrets: %w", err)
+		}
+		if len(secrets) == 0 {
+			return errors.New("no secrets to delete")
+		}
+		names := make([]string, 0, len(secrets))
+		for _, sec := range secrets {
+			names = append(names, sec.Name+"  "+strings.Join(sec.Hosts, ","))
+		}
+		choice, err := a.choose("Which secret?", names)
+		if err != nil {
+			return err
+		}
+		name = secrets[choice].Name
 	}
 	if err := a.Store.DeleteSecret(ctx, name); err != nil {
 		return fmt.Errorf("delete %s: %w", name, err)
@@ -417,10 +442,11 @@ func (a App) fill(value, flag, label string) (string, error) {
 
 // choose asks the user to pick one of options by number, on the terminal. The first is the default.
 func (a App) choose(label string, options []string) (int, error) {
-	if len(options) == 1 {
-		return 0, nil
-	}
 	if !a.Interactive {
+		// A script gets the only option; with more it has to say which, so it is told how.
+		if len(options) == 1 {
+			return 0, nil
+		}
 		return 0, fmt.Errorf("%s: %d choices and no terminal to ask on", label, len(options))
 	}
 	var menu strings.Builder

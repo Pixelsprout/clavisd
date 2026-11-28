@@ -15,16 +15,16 @@ import (
 // usage is printed when the command line is wrong.
 const usage = `usage: clavisd <command> [flags]
 
-  init          create the database             [--backend passphrase|fido2]
-  enroll        add a way to unlock             [--backend passphrase|fido2] [--generate]
+  init          create the database              [--backend passphrase|fido2]
+  enroll        add a way to unlock              [--backend passphrase|fido2] [--generate]
   slots         show the ways to unlock
-  revoke        remove a way to unlock           --slot ID
+  revoke        remove a way to unlock           [--slot ID]
   import        store a secret, print its stub   [--name NAME] [--hosts HOST[,HOST...]]
   list          show secret metadata
   delete        remove a secret                  [--name NAME]
   login         log in to an OAuth provider      [--name PROVIDER]
   ca            print the CA certificate that clients must trust
-  serve         run the proxy                   [--listen ADDR]
+  serve         run the proxy                    [--listen ADDR]
   logs          print the newest audit log entries  [--limit N]
   audit         check the audit log chain, print the entries that fail
 

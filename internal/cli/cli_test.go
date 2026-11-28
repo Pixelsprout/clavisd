@@ -380,6 +380,25 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 		t.Fatalf("revoke missing: %v", err)
 	}
 
+	// Without a name or an id, delete and revoke offer what is there.
+	app.ReadSecret = func() ([]byte, error) { return []byte("token"), nil }
+	if err := app.Import(ctx, "github", "api.github.com"); err != nil {
+		t.Fatal(err)
+	}
+	q := &answers{queue: []string{"1"}}
+	app.Ask, app.Interactive = q.ask, true
+	if err := app.Delete(ctx, ""); err != nil || !strings.Contains(q.labels[0], "1) github  api.github.com") {
+		t.Fatalf("delete menu: %q, %v", q.labels, err)
+	}
+	if secrets, _ := st.ListSecrets(ctx); len(secrets) != 0 {
+		t.Fatalf("delete left %+v", secrets)
+	}
+	q.queue = []string{"1"}
+	if err := app.Revoke(ctx, 0); err == nil || !strings.Contains(q.labels[1], "1) 2  fido2") {
+		t.Fatalf("revoke menu: %q, %v", q.labels, err)
+	}
+	app.Interactive = false
+
 	// A generated recovery passphrase is printed once and opens the database when the key is gone.
 	out.Reset()
 	if err := app.Enroll(ctx, "passphrase", true); err != nil {
