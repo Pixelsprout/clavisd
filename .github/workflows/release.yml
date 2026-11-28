@@ -1,0 +1,27 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # git describe needs the tags
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: make test release
+      - run: cd dist/release && sha256sum clavisd-* > checksums.txt
+      # A release made on GitHub first gets the files attached; a bare tag gets a draft to review.
+      - run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --draft --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/release/* --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}

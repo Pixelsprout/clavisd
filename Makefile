@@ -4,9 +4,10 @@ VERSION := $(shell git describe --tags --always --dirty)
 OSES := darwin linux
 COVERAGE_PROFILE := $(DIST)/coverage.out
 
-.PHONY: all build test lint clean
+.PHONY: all build test lint vulncheck release clean
 
-all: lint test build
+# all is what CI runs, in the same order; CI also runs test on macOS.
+all: lint test vulncheck build
 
 $(DIST):
 	@mkdir -p $@
@@ -17,11 +18,24 @@ build: $(OSES:%=build-%)
 build-%: | $(DIST)
 	CGO_ENABLED=0 GOOS=$* go build -ldflags "-X main.version=$(VERSION)" -o $(DIST)/$*/clavisd .
 
+# release builds the binaries for the release page, one per platform, named clavisd-<os>-<arch>.
+PLATFORMS := linux-amd64 linux-arm64 darwin-amd64 darwin-arm64
+
+release: $(PLATFORMS:%=$(DIST)/release/clavisd-%)
+
+$(DIST)/release/clavisd-%:
+	@mkdir -p $(@D)
+	CGO_ENABLED=0 GOOS=$(word 1,$(subst -, ,$*)) GOARCH=$(word 2,$(subst -, ,$*)) go build -ldflags "-X main.version=$(VERSION)" -o $@ .
+
 lint: $(OSES:%=lint-%)
 
 # Each operating system has its own files, so each gets its own lint run.
 lint-%:
 	GOOS=$* golangci-lint run ./...
+
+# vulncheck reports known vulnerabilities in the dependencies that the code actually reaches.
+vulncheck:
+	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
 test: | $(DIST)
 	go test -race -coverprofile=$(COVERAGE_PROFILE) ./...

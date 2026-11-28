@@ -1,5 +1,7 @@
 # Clavis
 
+[![CI](https://github.com/reznik99/clavisd/actions/workflows/ci.yml/badge.svg)](https://github.com/reznik99/clavisd/actions/workflows/ci.yml)
+
 Credential-injecting HTTPS proxy. Your secrets never enter the sandbox.
 
 Run coding agents, `gh`, or any script that talks to an API, in a sandbox
