@@ -207,7 +207,7 @@ func fakeFIDO2(t *testing.T, key string) {
 			t.Fatal(err)
 		}
 	}
-	write("fido2-token", "#!/bin/sh\necho '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'\n")
+	write("fido2-token", "#!/bin/sh\ncase \"$1\" in -I) case \"$2\" in *nopin*) echo 'options: rk, up, noclientPin';; *) echo 'options: rk, up, clientPin';; esac; exit 0;; esac\necho '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'\n")
 	write("fido2-cred", "#!/bin/sh\nread h; read r; read u; read i\necho $h; echo $r; echo packed; echo YXV0aA==; echo Y3JlZC0x; echo cHVi; echo c2ln\n")
 	write("fido2-assert", "#!/bin/sh\nread h; read r; read c; read s\necho $h; echo $r; echo YXV0aA==; echo c2ln\n"+
 		"printf '%s' \"$s$c"+key+"\" | sha256sum | cut -c1-64 | xxd -r -p | base64 -w0; echo\n")
@@ -217,14 +217,12 @@ func fakeFIDO2(t *testing.T, key string) {
 func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 	ctx := t.Context()
 	fakeFIDO2(t, "key-A")
-	app := App{
-		DBPath: filepath.Join(t.TempDir(), "clavis.db"),
-		Ask:    func(string, bool) ([]byte, error) { t.Fatal("asked on the terminal"); return nil, nil },
-		Out:    &bytes.Buffer{},
-	}
+	q := &answers{queue: []string{"1", "", "1"}} // the one key, keep the name, PIN and touch
+	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), Ask: q.ask, Out: &bytes.Buffer{}, Interactive: true}
 	if err := app.Init(ctx, "fido2"); err != nil {
 		t.Fatal(err)
 	}
+	app.Ask = func(string, bool) ([]byte, error) { t.Fatal("asked on the terminal"); return nil, nil }
 	st, err := store.Open(app.DBPath)
 	if err != nil {
 		t.Fatal(err)
@@ -237,7 +235,7 @@ func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 	app.Store = st
 	_, dbek, err := app.unlock(ctx)
 	slots, _ := st.Slots(ctx)
-	if err != nil || len(dbek) != crypto.KeySize || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || string(slots[0].Credential) != "cred-1" {
+	if err != nil || len(dbek) != crypto.KeySize || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || string(slots[0].Credential) != "cred-1" || !slots[0].PIN {
 		t.Fatalf("unlock: %+v, %d-byte DBEK, %v", slots, len(dbek), err)
 	}
 	fakeFIDO2(t, "key-B")
@@ -266,7 +264,7 @@ func (q *answers) ask(label string, _ bool) ([]byte, error) {
 	}
 	next := q.queue[0]
 	q.queue = q.queue[1:]
-	return []byte(next + "\n"), nil
+	return []byte(next), nil
 }
 
 func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
@@ -279,8 +277,8 @@ func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
 	if err := app.Init(ctx, ""); err != nil {
 		t.Fatal(err)
 	}
-	if len(q.labels) != 3 || !strings.Contains(q.labels[0], "1) a passphrase") || !strings.Contains(q.labels[1], "2) /dev/hidraw10") ||
-		!strings.Contains(q.labels[2], "Name for this key [") {
+	if len(q.labels) != 3 || !strings.Contains(q.labels[0], "1) a passphrase") || !strings.Contains(q.labels[1], "2) Nitrokey 3  vendor=0x20a0, product=0x42b2  /dev/nopin10") ||
+		!strings.Contains(q.labels[2], "Name for this key") {
 		t.Fatalf("menus shown: %q", q.labels)
 	}
 	st, err := store.Open(app.DBPath)
@@ -294,7 +292,7 @@ func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
 	})
 	app.Store = st
 	slots, err := st.Slots(ctx)
-	if err != nil || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || slots[0].Label != "vendor=0x20a0, product=0x42b2 (Nitrokey 3)" {
+	if err != nil || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || slots[0].Label != "Nitrokey 3" || slots[0].PIN {
 		t.Fatalf("slots = %+v, %v", slots, err)
 	}
 
@@ -324,7 +322,7 @@ func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
 func twoKeys(t *testing.T) {
 	t.Helper()
 	dir, _, _ := strings.Cut(os.Getenv("PATH"), string(os.PathListSeparator))
-	script := "#!/bin/sh\necho '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'\necho '/dev/hidraw10: vendor=0x20a0, product=0x42b2 (Nitrokey 3)'\n"
+	script := "#!/bin/sh\ncase \"$1\" in -I) case \"$2\" in *nopin*) echo 'options: rk, up, noclientPin';; *) echo 'options: rk, up, clientPin';; esac; exit 0;; esac\necho '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'\necho '/dev/nopin10: vendor=0x20a0, product=0x42b2 (Nitrokey 3)'\n"
 	if err := os.WriteFile(filepath.Join(dir, "fido2-token"), []byte(script), 0o700); err != nil { //nolint:gosec // test tool
 		t.Fatal(err)
 	}
@@ -355,9 +353,12 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 
 	// A key is enrolled with the passphrase as proof; from then on the key opens the database alone.
 	fakeFIDO2(t, "key-A")
+	q0 := &answers{queue: []string{passphrase, "1", "", "1"}} // passphrase as proof, the one key, keep the name, PIN and touch
+	app.Ask, app.Interactive = q0.ask, true
 	if err := app.Enroll(ctx, "fido2", false); err != nil {
 		t.Fatal(err)
 	}
+	app.Interactive = false
 	app.Ask = func(string, bool) ([]byte, error) {
 		t.Fatal("asked for the passphrase with a key plugged in")
 		return nil, nil

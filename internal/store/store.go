@@ -44,6 +44,7 @@ CREATE TABLE slots (
 	label        TEXT NOT NULL,
 	salt         BLOB NOT NULL,
 	credential   BLOB NOT NULL,
+	pin          INTEGER NOT NULL DEFAULT 1,
 	wrapped_dbek BLOB NOT NULL,
 	created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -93,6 +94,7 @@ type Slot struct {
 	Label       string  // what the user called the factor
 	Salt        []byte  // for the key derivation: Argon2 for a passphrase, hmac-secret for a FIDO2 key
 	Credential  []byte  // FIDO2 credential id; empty for a passphrase
+	PIN         bool    // the FIDO2 key is asked for its PIN, not just a touch
 	WrappedDBEK []byte  // database key, sealed with the wrapping key
 	CreatedAt   string  // UTC, set by SQLite
 }
@@ -194,14 +196,14 @@ func (s *Store) GetMeta(ctx context.Context) (Meta, error) {
 // Slots returns every slot, oldest first.
 func (s *Store) Slots(ctx context.Context) (slots []Slot, err error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, backend, label, salt, credential, wrapped_dbek, created_at FROM slots ORDER BY id`)
+		`SELECT id, backend, label, salt, credential, pin, wrapped_dbek, created_at FROM slots ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("query slots: %w", err)
 	}
 	defer func() { err = errors.Join(err, rows.Close()) }()
 	for rows.Next() {
 		var sl Slot
-		if err := rows.Scan(&sl.ID, &sl.Backend, &sl.Label, &sl.Salt, &sl.Credential, &sl.WrappedDBEK, &sl.CreatedAt); err != nil {
+		if err := rows.Scan(&sl.ID, &sl.Backend, &sl.Label, &sl.Salt, &sl.Credential, &sl.PIN, &sl.WrappedDBEK, &sl.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan slot: %w", err)
 		}
 		slots = append(slots, sl)
@@ -219,8 +221,8 @@ func (s *Store) AddSlot(ctx context.Context, sl Slot) (int64, error) {
 		sl.Credential = []byte{}
 	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO slots (backend, label, salt, credential, wrapped_dbek) VALUES (?, ?, ?, ?, ?)`,
-		sl.Backend, sl.Label, sl.Salt, sl.Credential, sl.WrappedDBEK)
+		`INSERT INTO slots (backend, label, salt, credential, pin, wrapped_dbek) VALUES (?, ?, ?, ?, ?, ?)`,
+		sl.Backend, sl.Label, sl.Salt, sl.Credential, sl.PIN, sl.WrappedDBEK)
 	if err != nil {
 		return 0, fmt.Errorf("insert slot: %w", err)
 	}

@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"clavisd/internal/crypto"
@@ -31,11 +32,14 @@ const (
 // Device is one plugged-in key as fido2-token lists it.
 type Device struct {
 	Path        string // what the tools take as the device argument
-	Description string // vendor, product and name, for the user
+	Name        string // the key's own name, "Yubico YubiKey OTP+FIDO+CCID"
+	Description string // vendor and product ids
+	PIN         bool   // a PIN is set on the key
 }
 
 // Enroll runs authenticatorMakeCredential with the hmac-secret extension on device and returns the
-// credential id. The credential is not resident, so every later assertion must present the id.
+// credential id. The credential is not resident, so every later assertion must present the id. A key
+// with a PIN demands it here whatever the slot's unlock policy; fido2-cred asks when needed.
 func Enroll(ctx context.Context, device string) ([]byte, error) {
 	// Lines: client data hash, relying party id, user name, user id. None of them is a secret.
 	hash, err := crypto.RandomBytes(32)
@@ -47,7 +51,7 @@ func Enroll(ctx context.Context, device string) ([]byte, error) {
 		return nil, err
 	}
 	input := strings.Join([]string{b64Encode(hash), rpID, rpID, b64Encode(userID)}, "\n") + "\n"
-	lines, err := run(ctx, "fido2-cred", []string{"-M", "-h", "-t", "pin=true", device}, input, false)
+	lines, err := run(ctx, "fido2-cred", []string{"-M", "-h", device}, input, false)
 	if err != nil {
 		return nil, err
 	}
@@ -64,8 +68,8 @@ func Enroll(ctx context.Context, device string) ([]byte, error) {
 
 // HMACSecret runs authenticatorGetAssertion with the hmac-secret extension and returns the extension
 // output for salt. The device keeps two per-credential keys and picks one by whether the user was
-// verified, so Enroll and HMACSecret both request the PIN; otherwise one salt would give two secrets.
-func HMACSecret(ctx context.Context, credentialID, salt []byte) ([]byte, error) {
+// verified, so pin must be the same on every call for a credential, or one salt gives two secrets.
+func HMACSecret(ctx context.Context, credentialID, salt []byte, pin bool) ([]byte, error) {
 	if len(salt) != SaltSize {
 		return nil, fmt.Errorf("salt is %d bytes, want %d", len(salt), SaltSize)
 	}
@@ -79,7 +83,7 @@ func HMACSecret(ctx context.Context, credentialID, salt []byte) ([]byte, error) 
 		return nil, err
 	}
 	input := strings.Join([]string{b64Encode(hash), rpID, b64Encode(credentialID), b64Encode(salt)}, "\n") + "\n"
-	lines, err := run(ctx, "fido2-assert", []string{"-G", "-h", "-t", "pin=true", device}, input, false)
+	lines, err := run(ctx, "fido2-assert", []string{"-G", "-h", "-t", "pin=" + strconv.FormatBool(pin), device}, input, false)
 	if err != nil {
 		return nil, err
 	}
@@ -131,10 +135,39 @@ func ListDevices(ctx context.Context) ([]Device, error) {
 	}
 	devices := make([]Device, 0, len(lines))
 	for _, line := range lines {
-		path, description, _ := strings.Cut(line, ": ")
-		devices = append(devices, Device{Path: path, Description: description})
+		// "<path>: vendor=0x1050, product=0x0407 (Yubico YubiKey OTP+FIDO+CCID)"
+		path, rest, _ := strings.Cut(line, ": ")
+		d := Device{Path: path, Name: rest, Description: rest}
+		if i := strings.LastIndex(rest, " ("); i >= 0 && strings.HasSuffix(rest, ")") {
+			d.Name, d.Description = rest[i+2:len(rest)-1], rest[:i]
+		}
+		if d.PIN, err = hasPIN(ctx, d.Path); err != nil {
+			return nil, err
+		}
+		devices = append(devices, d)
 	}
 	return devices, nil
+}
+
+// hasPIN reads the clientPin option from fido2-token -I. An option the key reports as unset is printed
+// with a "no" prefix, so "noclientPin" means no PIN and "clientPin" means one is set.
+func hasPIN(ctx context.Context, device string) (bool, error) {
+	lines, err := run(ctx, "fido2-token", []string{"-I", device}, "", true)
+	if err != nil {
+		return false, err
+	}
+	for _, line := range lines {
+		options, ok := strings.CutPrefix(line, "options:")
+		if !ok {
+			continue
+		}
+		for option := range strings.SplitSeq(options, ",") {
+			if strings.EqualFold(strings.TrimSpace(option), "clientPin") {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // run executes a tool with input on stdin and returns the non-empty lines of its stdout. Its stderr is

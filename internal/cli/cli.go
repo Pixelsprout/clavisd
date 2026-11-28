@@ -474,8 +474,7 @@ func (a App) choose(label string, options []string) (int, error) {
 // generate makes the passphrase instead of asking for it, and prints it once.
 func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []byte, existing []store.Slot) (store.Slot, error) {
 	if backend == "" {
-		choice, err := a.choose("What wraps the master key?",
-			[]string{"a passphrase", "a FIDO2 security key, with its PIN and a touch"})
+		choice, err := a.choose("What wraps the master key?", []string{"a passphrase", "a FIDO2 security key"})
 		if err != nil {
 			return store.Slot{}, err
 		}
@@ -511,16 +510,17 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		}
 		names := make([]string, 0, len(devices))
 		for _, d := range devices {
-			names = append(names, d.Path+"  "+d.Description)
+			names = append(names, d.Name+"  "+d.Description+"  "+d.Path)
 		}
 		choice, err := a.choose("Which key?", names)
 		if err != nil {
 			return store.Slot{}, err
 		}
-		slot.Label = devices[choice].Description
+		device := devices[choice]
+		slot.Label = device.Name
 		if a.Interactive {
 			// Two keys of one model look the same; a name tells them apart in slots.
-			answer, err := a.Ask("Name for this key ["+slot.Label+"]: ", false)
+			answer, err := a.Ask("Name for this key, Enter to keep it: ", false)
 			if err != nil {
 				return store.Slot{}, fmt.Errorf("read name: %w", err)
 			}
@@ -528,7 +528,18 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 				slot.Label = name
 			}
 		}
-		if slot.Credential, err = fido2.Enroll(ctx, devices[choice].Path); err != nil {
+		// The unlock policy is fixed at enrolment: the secret differs with and without the PIN.
+		if device.PIN {
+			choice, err := a.choose("Unlock with", []string{"its PIN and a touch", "a touch only"})
+			if err != nil {
+				return store.Slot{}, err
+			}
+			slot.PIN = choice == 0
+		} else {
+			say("%s has no PIN: a touch only will unlock it", slot.Label)
+		}
+		say("%s: enter its PIN if asked, then touch it", slot.Label)
+		if slot.Credential, err = fido2.Enroll(ctx, device.Path); err != nil {
 			return store.Slot{}, fmt.Errorf("enroll key: %w", err)
 		}
 		if slot.Salt, err = crypto.RandomBytes(fido2.SaltSize); err != nil {
@@ -573,7 +584,12 @@ func (a App) wrappingKey(ctx context.Context, slot store.Slot) ([]byte, error) {
 		}
 		return crypto.KeyFromPassphrase(passphrase, slot.Salt), nil
 	case store.BackendFIDO2:
-		secret, err := fido2.HMACSecret(ctx, slot.Credential, slot.Salt)
+		if slot.PIN {
+			say("%s: enter its PIN, then touch it", slot.Label)
+		} else {
+			say("%s: touch it", slot.Label)
+		}
+		secret, err := fido2.HMACSecret(ctx, slot.Credential, slot.Salt, slot.PIN)
 		if err != nil {
 			return nil, fmt.Errorf("ask key: %w", err)
 		}
@@ -639,6 +655,11 @@ func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []
 		}
 	}
 	return store.Meta{}, nil, fmt.Errorf("unlock: %w", errors.Join(failures...))
+}
+
+// say prints a line for the user on stderr, so stdout stays what a command outputs.
+func say(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
 }
 
 // readTTY reads one line from the terminal, so stdin stays free for a piped secret. A hidden line is not shown.
