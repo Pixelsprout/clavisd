@@ -25,6 +25,7 @@ import (
 	"golang.org/x/term"
 
 	"clavisd/internal/crypto"
+	"clavisd/internal/fido2"
 	"clavisd/internal/harden"
 	"clavisd/internal/oauth"
 	"clavisd/internal/prompt"
@@ -60,53 +61,93 @@ func Default() (App, error) {
 	return App{DBPath: path, Providers: oauth.Providers, Ask: readTTY, ReadSecret: readSecret, Out: os.Stdout}, nil
 }
 
-// Init creates the database, with a new DBEK and a new interception CA.
+// Init creates the database, with a new DBEK and a new interception CA. The backend decides what wraps
+// the DBEK: a passphrase, or a FIDO2 key.
 func (a App) Init(ctx context.Context, backend string) error {
-	if store.Backend(backend) != store.BackendPassphrase {
-		return fmt.Errorf("unknown backend %q (valid: %s)", backend, store.BackendPassphrase)
-	}
 	// Checked again by store.Create; this only saves typing a passphrase for nothing.
 	if _, err := os.Stat(a.DBPath); err == nil {
 		return fmt.Errorf("database %s already exists", a.DBPath)
 	}
-	passphrase, err := a.Ask("New passphrase: ", true)
+	meta := store.Meta{Backend: store.Backend(backend)}
+	kek, err := a.newWrappingKey(ctx, &meta)
 	if err != nil {
-		return fmt.Errorf("read passphrase: %w", err)
+		return err
 	}
-	repeat, err := a.Ask("Repeat passphrase: ", true)
-	if err != nil {
-		return fmt.Errorf("read passphrase: %w", err)
-	}
-	if len(passphrase) == 0 || !bytes.Equal(passphrase, repeat) {
-		return errors.New("passphrases are empty or do not match")
-	}
-	salt, err := crypto.RandomBytes(16)
-	if err != nil {
-		return fmt.Errorf("generate salt: %w", err)
-	}
+	defer clear(kek)
 	dbek, err := crypto.RandomBytes(crypto.KeySize)
 	if err != nil {
 		return fmt.Errorf("generate DBEK: %w", err)
 	}
-	wrapped, err := crypto.Seal(crypto.DeriveKey(passphrase, salt), dbek, aadDBEK)
-	if err != nil {
+	if meta.WrappedDBEK, err = crypto.Seal(kek, dbek, aadDBEK); err != nil {
 		return fmt.Errorf("wrap DBEK: %w", err)
 	}
 	caCert, caKey, err := crypto.GenerateCA()
 	if err != nil {
 		return fmt.Errorf("generate CA: %w", err)
 	}
-	sealedKey, err := crypto.Seal(dbek, caKey, aadCAKey)
-	if err != nil {
+	meta.CACert = caCert
+	if meta.CAKey, err = crypto.Seal(dbek, caKey, aadCAKey); err != nil {
 		return fmt.Errorf("seal CA key: %w", err)
 	}
-	err = store.Create(ctx, a.DBPath, store.Meta{
-		Backend: store.BackendPassphrase, KDFSalt: salt, WrappedDBEK: wrapped, CACert: caCert, CAKey: sealedKey,
-	})
-	if err != nil {
+	if err := store.Create(ctx, a.DBPath, meta); err != nil {
 		return fmt.Errorf("create database: %w", err)
 	}
 	return nil
+}
+
+// newWrappingKey derives the new key that wraps the DBEK of a new database and records in meta what wrappingKey
+// will need: the Argon2 salt for a passphrase, the credential id and hmac salt for a FIDO2 key.
+func (a App) newWrappingKey(ctx context.Context, meta *store.Meta) ([]byte, error) {
+	switch meta.Backend {
+	case store.BackendPassphrase:
+		passphrase, err := a.Ask("New passphrase: ", true)
+		if err != nil {
+			return nil, fmt.Errorf("read passphrase: %w", err)
+		}
+		repeat, err := a.Ask("Repeat passphrase: ", true)
+		if err != nil {
+			return nil, fmt.Errorf("read passphrase: %w", err)
+		}
+		if len(passphrase) == 0 || !bytes.Equal(passphrase, repeat) {
+			return nil, errors.New("passphrases are empty or do not match")
+		}
+		if meta.KDFSalt, err = crypto.RandomBytes(16); err != nil {
+			return nil, fmt.Errorf("generate salt: %w", err)
+		}
+		return crypto.KeyFromPassphrase(passphrase, meta.KDFSalt), nil
+	case store.BackendFIDO2:
+		var err error
+		if meta.Credential, err = fido2.Enroll(ctx); err != nil {
+			return nil, fmt.Errorf("enroll key: %w", err)
+		}
+		if meta.KDFSalt, err = crypto.RandomBytes(fido2.SaltSize); err != nil {
+			return nil, fmt.Errorf("generate salt: %w", err)
+		}
+		return a.wrappingKey(ctx, *meta)
+	default:
+		return nil, fmt.Errorf("unknown backend %q (valid: %s, %s)", meta.Backend, store.BackendPassphrase, store.BackendFIDO2)
+	}
+}
+
+// wrappingKey derives the key that wraps the DBEK from what meta recorded, asking the user or the key.
+func (a App) wrappingKey(ctx context.Context, meta store.Meta) ([]byte, error) {
+	switch meta.Backend {
+	case store.BackendPassphrase:
+		passphrase, err := a.Ask("Passphrase: ", true)
+		if err != nil {
+			return nil, fmt.Errorf("read passphrase: %w", err)
+		}
+		return crypto.KeyFromPassphrase(passphrase, meta.KDFSalt), nil
+	case store.BackendFIDO2:
+		secret, err := fido2.HMACSecret(ctx, meta.Credential, meta.KDFSalt)
+		if err != nil {
+			return nil, fmt.Errorf("ask key: %w", err)
+		}
+		defer clear(secret)
+		return crypto.SubKey(secret, "dbek")
+	default:
+		return nil, fmt.Errorf("unknown backend %q", meta.Backend)
+	}
 }
 
 // Import stores a secret and prints the stub to use in its place.
@@ -340,22 +381,20 @@ func (a App) printEntries(entries []store.AuditEntry) error {
 	return nil
 }
 
-// unlock asks for the passphrase and returns the settings and the DBEK.
+// unlock asks the backend for its key and returns the settings and the DBEK.
 func (a App) unlock(ctx context.Context) (store.Meta, []byte, error) {
 	meta, err := a.Store.GetMeta(ctx)
 	if err != nil {
 		return store.Meta{}, nil, fmt.Errorf("load meta: %w", err)
 	}
-	if meta.Backend != store.BackendPassphrase {
-		return store.Meta{}, nil, fmt.Errorf("unknown backend %q", meta.Backend)
-	}
-	passphrase, err := a.Ask("Passphrase: ", true)
+	kek, err := a.wrappingKey(ctx, meta)
 	if err != nil {
-		return store.Meta{}, nil, fmt.Errorf("read passphrase: %w", err)
+		return store.Meta{}, nil, err
 	}
-	dbek, err := crypto.Open(crypto.DeriveKey(passphrase, meta.KDFSalt), meta.WrappedDBEK, aadDBEK)
+	defer clear(kek)
+	dbek, err := crypto.Open(kek, meta.WrappedDBEK, aadDBEK)
 	if err != nil {
-		return store.Meta{}, nil, fmt.Errorf("unwrap DBEK (wrong passphrase?): %w", err)
+		return store.Meta{}, nil, fmt.Errorf("unwrap DBEK (wrong passphrase or key?): %w", err)
 	}
 	return meta, dbek, nil
 }

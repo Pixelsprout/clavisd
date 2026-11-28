@@ -35,8 +35,8 @@ func RandomBytes(n int) ([]byte, error) {
 	return b, nil
 }
 
-// DeriveKey turns a passphrase into a key with Argon2id. The parameters are the second set of RFC 9106.
-func DeriveKey(passphrase, salt []byte) []byte {
+// KeyFromPassphrase turns a passphrase into a key with Argon2id. The parameters are the second set of RFC 9106.
+func KeyFromPassphrase(passphrase, salt []byte) []byte {
 	return argon2.IDKey(passphrase, salt, 3, 64*1024, 4, KeySize)
 }
 

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -192,5 +193,60 @@ func TestLogsPrintsNewestFirstAndAuditPrintsOnlyFailedEntries(t *testing.T) {
 	}
 	if err := app.Audit(ctx); err == nil || !strings.Contains(out.String(), "forged") || strings.Contains(out.String(), "github") {
 		t.Fatalf("Audit printed %q, %v; want only the failed entry", out.String(), err)
+	}
+}
+
+// fakeFIDO2 puts fake libfido2 tools on PATH. The hmac secret is a function of the salt and a "key
+// identity", so a second key gives a different secret for the same credential.
+func fakeFIDO2(t *testing.T, key string) {
+	t.Helper()
+	dir := t.TempDir()
+	write := func(name, script string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil { //nolint:gosec // test tool
+			t.Fatal(err)
+		}
+	}
+	write("fido2-token", "#!/bin/sh\necho '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'\n")
+	write("fido2-cred", "#!/bin/sh\nread h; read r; read u; read i\necho $h; echo $r; echo packed; echo YXV0aA==; echo Y3JlZC0x; echo cHVi; echo c2ln\n")
+	write("fido2-assert", "#!/bin/sh\nread h; read r; read c; read s\necho $h; echo $r; echo YXV0aA==; echo c2ln\n"+
+		"printf '%s' \"$s$c"+key+"\" | sha256sum | cut -c1-64 | xxd -r -p | base64 -w0; echo\n")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
+	ctx := t.Context()
+	fakeFIDO2(t, "key-A")
+	app := App{
+		DBPath: filepath.Join(t.TempDir(), "clavis.db"),
+		Ask:    func(string, bool) ([]byte, error) { t.Fatal("asked on the terminal"); return nil, nil },
+		Out:    &bytes.Buffer{},
+	}
+	if err := app.Init(ctx, "fido2"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(app.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	app.Store = st
+	meta, dbek, err := app.unlock(ctx)
+	if err != nil || len(dbek) != crypto.KeySize || meta.Backend != store.BackendFIDO2 || string(meta.Credential) != "cred-1" {
+		t.Fatalf("unlock: %+v, %d-byte DBEK, %v", meta, len(dbek), err)
+	}
+	fakeFIDO2(t, "key-B")
+	if _, _, err := app.unlock(ctx); err == nil {
+		t.Fatal("another key unlocked the database")
+	}
+}
+
+func TestInitRejectsAnUnknownBackend(t *testing.T) {
+	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db")}
+	if err := app.Init(t.Context(), "tpm"); err == nil || !strings.Contains(err.Error(), "unknown backend") {
+		t.Fatalf("Init(tpm): %v", err)
 	}
 }

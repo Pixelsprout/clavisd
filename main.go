@@ -16,7 +16,7 @@ import (
 // usage is printed when the command line is wrong.
 const usage = `usage: clavisd <command> [flags]
 
-  init          create the database             [--backend passphrase]
+  init          create the database             [--backend passphrase|fido2]
   import        store a secret, print its stub   --name NAME --hosts HOST[,HOST...]
   list          show secret metadata
   delete        remove a secret                  --name NAME
@@ -44,7 +44,7 @@ func run(args []string) (err error) {
 		return fmt.Errorf("harden process: %w", err)
 	}
 	flags := flag.NewFlagSet(args[0], flag.ExitOnError)
-	backend := flags.String("backend", "passphrase", "master key backend")
+	backend := flags.String("backend", "passphrase", "what wraps the master key: passphrase or fido2")
 	name := flags.String("name", "", "secret or provider name")
 	hosts := flags.String("hosts", "", "comma-separated exact hosts the secret may be sent to")
 	listen := flags.String("listen", "127.0.0.1:8177", "proxy listen address")

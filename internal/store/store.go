@@ -26,6 +26,9 @@ const (
 	// BackendPassphrase derives the master key from a passphrase that the user types.
 	BackendPassphrase Backend = "passphrase"
 
+	// BackendFIDO2 derives the master key from the hmac-secret of a FIDO2 security key.
+	BackendFIDO2 Backend = "fido2"
+
 	KindStatic Kind = "static" // a secret that the user imported, such as an API key
 	KindOAuth  Kind = "oauth"  // a token that the proxy took from an OAuth login
 
@@ -36,7 +39,8 @@ CREATE TABLE meta (
 	kdf_salt     BLOB NOT NULL,
 	wrapped_dbek BLOB NOT NULL,
 	ca_cert      BLOB NOT NULL,
-	ca_key       BLOB NOT NULL
+	ca_key       BLOB NOT NULL,
+	credential   BLOB NOT NULL DEFAULT X''
 );
 CREATE TABLE secrets (
 	name       TEXT PRIMARY KEY,
@@ -73,10 +77,11 @@ type Kind string
 // Meta is the single row of settings and wrapped keys.
 type Meta struct {
 	Backend     Backend // how the master key is obtained
-	KDFSalt     []byte  // salt for the passphrase key derivation
+	KDFSalt     []byte  // salt for the key derivation: Argon2 for a passphrase, hmac-secret for a FIDO2 key
 	WrappedDBEK []byte  // database key, sealed with the master key
 	CACert      []byte  // interception CA certificate, PEM
 	CAKey       []byte  // interception CA key, PEM, sealed with the DBEK
+	Credential  []byte  // FIDO2 credential id; empty for a passphrase
 }
 
 // Secret is one stored credential. Its value stays sealed until Decrypt.
@@ -134,8 +139,13 @@ func Create(ctx context.Context, path string, m Meta) (err error) {
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("create schema: %w", err)
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO meta VALUES (?, ?, ?, ?, ?)`,
-		m.Backend, m.KDFSalt, m.WrappedDBEK, m.CACert, m.CAKey)
+	// A nil slice would bind as NULL; the column is NOT NULL so that every row is readable the same way.
+	credential := m.Credential
+	if credential == nil {
+		credential = []byte{}
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO meta VALUES (?, ?, ?, ?, ?, ?)`,
+		m.Backend, m.KDFSalt, m.WrappedDBEK, m.CACert, m.CAKey, credential)
 	if err != nil {
 		return fmt.Errorf("insert meta: %w", err)
 	}
@@ -165,8 +175,8 @@ func (s *Store) Close() error {
 // GetMeta returns the settings and wrapped keys.
 func (s *Store) GetMeta(ctx context.Context) (Meta, error) {
 	var m Meta
-	err := s.db.QueryRowContext(ctx, `SELECT backend, kdf_salt, wrapped_dbek, ca_cert, ca_key FROM meta`).
-		Scan(&m.Backend, &m.KDFSalt, &m.WrappedDBEK, &m.CACert, &m.CAKey)
+	err := s.db.QueryRowContext(ctx, `SELECT backend, kdf_salt, wrapped_dbek, ca_cert, ca_key, credential FROM meta`).
+		Scan(&m.Backend, &m.KDFSalt, &m.WrappedDBEK, &m.CACert, &m.CAKey, &m.Credential)
 	if err != nil {
 		return Meta{}, fmt.Errorf("read meta: %w", err)
 	}
