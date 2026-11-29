@@ -18,7 +18,7 @@ import (
 const usage = `usage: clavisd <command> [flags]
 
   init            create the database                 [--backend passphrase|fido2]
-  login           log in to an OAuth provider         [--name PROVIDER]
+  login           log in to an agent or remote MCP    [--name NAME] [--url URL] [--scope SCOPES]
   serve           run the proxy                       [--listen ADDR]
   secret import   store a secret, print its stub      [--name NAME] [--hosts HOST[,HOST...]]
   secret list     show secret metadata
@@ -72,6 +72,8 @@ func run(args []string) (err error) {
 	flags := flag.NewFlagSet(command, flag.ExitOnError)
 	backend := flags.String("backend", "", "what wraps the master key: passphrase or fido2")
 	name := flags.String("name", "", "secret or provider name")
+	mcpURL := flags.String("url", "", "login: remote MCP URL; omit for an agent provider")
+	scope := flags.String("scope", "", "login: MCP OAuth scopes, separated by spaces; default from server metadata")
 	hosts := flags.String("hosts", "", "comma-separated exact hosts the secret may be sent to")
 	listen := flags.String("listen", "127.0.0.1:8177", "proxy listen address")
 	limit := flags.Int("limit", 50, "number of audit log entries to print")
@@ -90,8 +92,16 @@ func run(args []string) (err error) {
 	}
 	ctx := context.Background()
 	commands := map[string]func() error{
-		"init":          func() error { return app.Init(ctx, *backend) },
-		"login":         func() error { return app.Login(ctx, *name) },
+		"init": func() error { return app.Init(ctx, *backend) },
+		"login": func() error {
+			if *mcpURL != "" {
+				return app.LoginMCP(ctx, *name, *mcpURL, *scope)
+			}
+			if *scope != "" {
+				return errors.New("--scope requires --url")
+			}
+			return app.Login(ctx, *name)
+		},
 		"serve":         func() error { return app.Serve(ctx, *listen) },
 		"secret import": func() error { return app.Import(ctx, *name, *hosts) },
 		"secret list":   func() error { return app.List(ctx) },

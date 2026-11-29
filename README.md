@@ -95,6 +95,43 @@ export GH_TOKEN=clavis_stub_github_…           # the stub that import printed
 Run `claude`, `codex` or `gh` as usual. The first request brings up a dialog on
 the host.
 
+## Remote MCP login
+
+Run MCP login on the host:
+
+```sh
+clavisd login --name linear --url https://mcp.linear.app/mcp
+```
+
+Clavis uses the official Go MCP SDK to discover OAuth settings and register a public client named Clavis.
+Open the printed URL in your browser.
+Approve access to the service.
+The browser redirects to `http://localhost:8178/callback`, where no web server runs.
+Copy the complete address from the browser, even though the page does not load.
+Paste that address into Clavis.
+
+Clavis prints a Claude Code command, Codex TOML, and OpenCode v2 JSON.
+Add the configuration for your client inside the VM.
+Each configuration contains only the stub.
+The client must trust the Clavis CA and use the Clavis HTTPS proxy.
+No agent needs to log in on the host first.
+
+The same command supports other HTTPS MCP servers with OAuth discovery, PKCE S256, and public dynamic client registration.
+Servers that require manual application registration are unsupported by this login flow.
+API keys still use `secret import`.
+Local MCP servers that use stdio do not use this flow.
+
+Use `--scope "read"` to override the scopes supplied by the server.
+Otherwise, Clavis uses the authentication challenge or protected resource metadata.
+Clavis refreshes tokens when the server supplies an expiry and refresh token.
+If authorization is revoked or an unrefreshable token expires, run login again.
+Repeated OAuth login preserves the stub.
+If the name already belongs to an imported static secret, choose another name, such as `linear-mcp`.
+
+No SQLite migration is required.
+Tokens and SDK refresh settings share the existing encrypted `secrets.sealed` value.
+Existing Anthropic and OpenAI login commands stay the same.
+
 ## Run at login
 
 `serve` starts locked and asks nothing until the first connection arrives. Then it unlocks through
@@ -132,7 +169,7 @@ TIME (UTC)           SECRET  DECISION       METHOD  URL
 
 ```
 init            create the database                 [--backend passphrase|fido2]
-login           log in to an OAuth provider         [--name anthropic|openai]
+login           log in to an agent or remote MCP    [--name NAME] [--url URL] [--scope SCOPES]
 serve           run the proxy                       [--listen ADDR]
 secret import   store a secret, print its stub      [--name NAME] [--hosts HOST[,HOST...]]
 secret list     show secret metadata

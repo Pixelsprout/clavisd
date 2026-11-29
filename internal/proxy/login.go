@@ -69,12 +69,23 @@ func (p *Proxy) getValidLogin(ctx context.Context, sec store.Secret) (oauth.Logi
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("read login: %w", err)
 	}
-	if time.Until(login.ExpiresAt) < refreshMargin {
+	if needsRefresh(login) {
 		if login, err = p.refreshLogin(ctx, sec.Name); err != nil {
 			return oauth.Login{}, fmt.Errorf("refresh login: %w", err)
 		}
 	}
 	return login, nil
+}
+
+// needsRefresh reports whether a token has expired or can be refreshed before expiry.
+func needsRefresh(login oauth.Login) bool {
+	if login.ExpiresAt.IsZero() {
+		return false // the service did not advertise an expiry
+	}
+	if login.RefreshToken == "" {
+		return !time.Now().Before(login.ExpiresAt)
+	}
+	return time.Until(login.ExpiresAt) < refreshMargin
 }
 
 // decryptLogin decrypts the login that an OAuth secret holds.
@@ -104,18 +115,26 @@ func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, err
 		return oauth.Login{}, fmt.Errorf("read login: %w", err)
 	}
 	// The request that held the lock before this one may have refreshed the login already.
-	if time.Until(login.ExpiresAt) >= refreshMargin {
+	if !needsRefresh(login) {
 		return login, nil
 	}
+	if login.RefreshToken == "" {
+		return oauth.Login{}, errors.New("login expired; run login again")
+	}
 	provider, ok := p.Providers[name]
-	if !ok {
+	if login.MCP == nil && !ok {
 		return oauth.Login{}, errors.New("no provider has this name")
 	}
 
 	// A client that hangs up must not lose a refresh token that the provider has already replaced.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	login, err = provider.Refresh(ctx, &http.Client{Transport: p.Transport}, login)
+	client := &http.Client{Transport: p.Transport}
+	if login.MCP != nil {
+		login, err = login.RefreshMCP(ctx, client)
+	} else {
+		login, err = provider.Refresh(ctx, client, login)
+	}
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("ask provider: %w", err)
 	}
@@ -123,7 +142,7 @@ func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, err
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("encode login: %w", err)
 	}
-	if _, err := p.Store.AddSecretOAuth(ctx, p.DBEK, name, provider.Hosts, value); err != nil {
+	if _, err := p.Store.AddSecretOAuth(ctx, p.DBEK, name, sec.Hosts, value); err != nil {
 		return oauth.Login{}, fmt.Errorf("store login: %w", err)
 	}
 	slog.Info("Login refreshed", "login", name, "expires", login.ExpiresAt.Format(time.RFC3339))

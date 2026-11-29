@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 // Providers maps the name on the command line to its provider. Each provider has its own file.
@@ -35,10 +37,11 @@ type Provider struct {
 
 // Login is what a provider returns. Clavis stores it sealed, as the value of one secret.
 type Login struct {
-	AccessToken  string    `json:"access_token"`       // what the proxy puts in place of the stub
-	RefreshToken string    `json:"refresh_token"`      // gets the next access token
-	IDToken      string    `json:"id_token,omitempty"` // who logged in; only some providers send it
-	ExpiresAt    time.Time `json:"expires_at"`         // when the access token stops working
+	AccessToken  string         `json:"access_token"`       // what the proxy puts in place of the stub
+	RefreshToken string         `json:"refresh_token"`      // gets the next access token
+	IDToken      string         `json:"id_token,omitempty"` // who logged in; only some providers send it
+	ExpiresAt    time.Time      `json:"expires_at"`         // when the access token stops working
+	MCP          *oauth2.Config `json:"mcp,omitempty"`      // SDK refresh settings, sealed with the tokens
 }
 
 // StubTokens returns the login with the stub in place of every real token. A JWT keeps its claims, so a client can read them.

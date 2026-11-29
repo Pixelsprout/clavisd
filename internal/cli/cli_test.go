@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -142,6 +144,191 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 	secrets, err := st.ListSecrets(ctx)
 	if err != nil || len(secrets) != 1 || secrets[0].Kind != store.KindOAuth || secrets[0].Hosts[0] != "api.acme.test" {
 		t.Fatalf("stored %+v, %v", secrets, err)
+	}
+}
+
+func TestMCPLoginStoresConfigurationAndRejectsInvalidCallbacks(t *testing.T) {
+	var out bytes.Buffer
+	var authorization *url.URL
+	callbackCase := "valid"
+	exchanges := 0
+	client := &http.Client{Transport: mcpTransport(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, ""
+		switch r.URL.Path {
+		case "/mcp":
+			status = http.StatusUnauthorized
+		case "/.well-known/oauth-protected-resource/mcp":
+			body = `{"resource":"https://mcp.example/mcp","authorization_servers":["https://auth.example"],"scopes_supported":["read","write"]}`
+		case "/.well-known/oauth-authorization-server":
+			body = `{"issuer":"https://auth.example","authorization_endpoint":"https://auth.example/authorize","token_endpoint":"https://auth.example/token","registration_endpoint":"https://auth.example/register","code_challenge_methods_supported":["S256"]}`
+		case "/register":
+			body = `{"client_id":"registered-client","token_endpoint_auth_method":"none"}`
+		case "/token":
+			exchanges++
+			if err := r.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			challenge := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
+			if authorization.Query().Get("code_challenge") != base64.RawURLEncoding.EncodeToString(challenge[:]) || authorization.Query().Get("code_challenge_method") != "S256" {
+				t.Fatal("the token request does not match the authorization challenge")
+			}
+			if r.PostForm.Get("code") != "one-use-code" || r.PostForm.Get("resource") != "https://mcp.example/mcp" || r.PostForm.Get("redirect_uri") != oauth.MCPRedirectURL {
+				t.Fatalf("token form = %v", r.PostForm)
+			}
+			body = `{"access_token":"real-mcp-access","refresh_token":"real-mcp-refresh","expires_in":3600}`
+			if callbackCase == "exchange-error" {
+				status, body = http.StatusBadRequest, `{"error":"real-mcp-secret-reflected-by-provider"}`
+			}
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+		}
+		return &http.Response{StatusCode: status, Status: http.StatusText(status), Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	app := App{
+		DBPath: filepath.Join(t.TempDir(), "clavis.db"), Out: &out, MCPClient: client,
+		Ask: func(label string, hidden bool) ([]byte, error) {
+			if hidden {
+				return []byte("test passphrase"), nil
+			}
+			var err error
+			authorization, err = url.Parse(regexp.MustCompile(`https://\S+`).FindString(out.String()))
+			if err != nil {
+				return nil, err
+			}
+			if authorization.Query().Get("scope") != "read" || authorization.Query().Get("resource") != "https://mcp.example/mcp" {
+				t.Fatalf("authorization URL = %s", authorization)
+			}
+			callback, _ := url.Parse(oauth.MCPRedirectURL)
+			query := url.Values{"code": {"one-use-code"}, "state": {authorization.Query().Get("state")}}
+			switch callbackCase {
+			case "wrong-state":
+				query.Set("state", "wrong")
+			case "missing-state":
+				query.Del("state")
+			case "wrong-redirect":
+				callback.Host = "other.example"
+			case "wrong-issuer":
+				query.Set("iss", "https://other.example")
+			case "missing-code":
+				query.Del("code")
+			case "denied":
+				query.Set("error", "access_denied")
+			case "code-only":
+				return []byte("one-use-code"), nil
+			}
+			callback.RawQuery = query.Encode()
+			return []byte(callback.String()), nil
+		},
+	}
+	if err := app.Init(t.Context(), "passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(app.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	app.Store = st
+	var originalStub string
+	for range 2 {
+		out.Reset()
+		if err := app.LoginMCP(t.Context(), "example", "https://mcp.example/mcp", "read"); err != nil {
+			t.Fatal(err)
+		}
+		sec, err := st.GetSecretByName(t.Context(), "example")
+		if err != nil || sec.Kind != store.KindOAuth || len(sec.Hosts) != 1 || sec.Hosts[0] != "mcp.example" {
+			t.Fatalf("secret = %+v, %v", sec, err)
+		}
+		if originalStub != "" && originalStub != sec.Stub {
+			t.Fatal("repeated login changed the stub")
+		}
+		originalStub = sec.Stub
+		_, dbek, err := app.unlock(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealedValue, err := sec.Decrypt(dbek)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var login oauth.Login
+		if err := json.Unmarshal(sealedValue, &login); err != nil || login.MCP == nil || login.MCP.ClientID != "registered-client" || login.AccessToken != "real-mcp-access" {
+			t.Fatalf("stored login = %+v, %v", login, err)
+		}
+		if strings.Contains(out.String(), "real-mcp-") || strings.Count(out.String(), sec.Stub) != 3 {
+			t.Fatalf("setup output: %s", out.String())
+		}
+		for _, want := range []string{"claude mcp add", "[mcp_servers.example]", `"oauth":false`, "http_headers"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("setup output lacks %q", want)
+			}
+		}
+	}
+	for _, invalid := range []string{"wrong-state", "missing-state", "wrong-redirect", "wrong-issuer", "missing-code", "denied", "code-only"} {
+		t.Run(invalid, func(t *testing.T) {
+			out.Reset()
+			callbackCase = invalid
+			if err := app.LoginMCP(t.Context(), "example", "https://mcp.example/mcp", "read"); err == nil {
+				t.Fatal("accepted invalid callback")
+			}
+			if exchanges != 2 {
+				t.Fatal("exchanged an invalid callback")
+			}
+		})
+	}
+	out.Reset()
+	callbackCase = "exchange-error"
+	if err := app.LoginMCP(t.Context(), "example", "https://mcp.example/mcp", "read"); err == nil || strings.Contains(err.Error(), "real-mcp-") {
+		t.Fatalf("token error was not safely reported: %v", err)
+	}
+	if err := app.LoginMCP(t.Context(), "anthropic", "https://mcp.example/mcp", ""); err == nil {
+		t.Fatal("MCP login accepted an agent provider name")
+	}
+	_, dbek, err := app.unlock(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddSecret(t.Context(), dbek, store.KindStatic, "static", []string{"mcp.example"}, []byte("existing-static")); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.LoginMCP(t.Context(), "static", "https://mcp.example/mcp", ""); err == nil {
+		t.Fatal("MCP login replaced a static secret")
+	}
+	// SQLite may keep recently written pages in its WAL.
+	for _, path := range []string{app.DBPath, app.DBPath + "-wal"} {
+		data, err := os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{"real-mcp-access", "real-mcp-refresh", "registered-client", "https://auth.example/token"} {
+			if bytes.Contains(data, []byte(secret)) {
+				t.Fatalf("database contains plaintext %q", secret)
+			}
+		}
+	}
+}
+
+func TestMCPSetupQuotesTheServerURL(t *testing.T) {
+	address := "https://mcp.example/mcp?label='test'&value=\"x\""
+	setup := mcpSetup("example", address, "stub")
+	var config struct {
+		MCP struct {
+			Servers map[string]struct{ URL string } `json:"servers"`
+		} `json:"mcp"`
+	}
+	for line := range strings.SplitSeq(setup, "\n") {
+		if strings.HasPrefix(line, `{"mcp"`) {
+			if err := json.Unmarshal([]byte(line), &config); err != nil || config.MCP.Servers["example"].URL != address {
+				t.Fatalf("OpenCode config: %s: %v", line, err)
+			}
+		}
+	}
+	if !strings.Contains(setup, `'"'"'test'"'"'`) || !strings.Contains(setup, fmt.Sprintf("url = %q", address)) {
+		t.Fatalf("unescaped setup: %s", setup)
 	}
 }
 
@@ -437,3 +624,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 		t.Fatalf("Slots printed %q, %v", out.String(), err)
 	}
 }
+
+type mcpTransport func(*http.Request) (*http.Response, error)
+
+func (f mcpTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

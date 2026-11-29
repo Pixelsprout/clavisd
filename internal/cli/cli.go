@@ -18,12 +18,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"golang.org/x/term"
 
 	"github.com/reznik99/clavisd/internal/crypto"
@@ -46,6 +48,7 @@ type App struct {
 	DBPath      string                                            // database file
 	Store       *store.Store                                      // open database; every command except Init needs it
 	Providers   map[string]oauth.Provider                         // OAuth providers of the login command, by name
+	MCPClient   *http.Client                                      // optional HTTP client for MCP login
 	Ask         func(label string, isHidden bool) ([]byte, error) // asks on the terminal; a hidden answer is not shown
 	ReadSecret  func() ([]byte, error)                            // reads the secret to import
 	Out         io.Writer                                         // where command output goes
@@ -239,7 +242,7 @@ func (a App) List(ctx context.Context) error {
 	return nil
 }
 
-// Login logs in to a provider in the browser, stores the login and prints how to give its stub to the tool.
+// Login logs in to an agent provider in the browser, stores the login and prints how to give its stub to the tool.
 func (a App) Login(ctx context.Context, name string) error {
 	valid := slices.Sorted(maps.Keys(a.Providers))
 	if name == "" {
@@ -314,6 +317,53 @@ func (a App) Login(ctx context.Context, name string) error {
 		return fmt.Errorf("print setup: %w", err)
 	}
 	return nil
+}
+
+// LoginMCP logs in to an MCP server in the browser, stores the login and prints how to give its stub to the tool.
+func (a App) LoginMCP(ctx context.Context, name, address, scope string) error {
+	server, err := url.Parse(address)
+	if err != nil || server.Scheme != "https" || server.Hostname() == "" || server.User != nil || server.Fragment != "" {
+		return errors.New("MCP URL must use HTTPS, with no user information or fragment")
+	}
+	name, err = a.fill(name, "name", "MCP connection name")
+	if err != nil {
+		return err
+	}
+	if !regexp.MustCompile(`^[a-z0-9-]+$`).MatchString(name) {
+		return errors.New("MCP name must contain only lowercase letters, digits, or hyphens")
+	}
+	if _, reserved := oauth.Providers[name]; reserved {
+		return fmt.Errorf("name %q is reserved for agent login", name)
+	}
+	sec, err := a.Store.GetSecretByName(ctx, name)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if err == nil && sec.Kind != store.KindOAuth {
+		return fmt.Errorf("name %q belongs to a static secret; choose another name for MCP login", name)
+	}
+	_, dbek, err := a.unlock(ctx)
+	if err != nil {
+		return fmt.Errorf("unlock database: %w", err)
+	}
+	client := a.MCPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	login, err := oauth.AuthorizeMCP(ctx, client, address, scope, a.readMCPCallback)
+	if err != nil {
+		return err
+	}
+	value, err := json.Marshal(login)
+	if err != nil {
+		return fmt.Errorf("encode login: %w", err)
+	}
+	stub, err := a.Store.AddSecretOAuth(ctx, dbek, name, []string{store.HostOf(server)}, value)
+	if err != nil {
+		return fmt.Errorf("store login: %w", err)
+	}
+	_, err = fmt.Fprintf(a.Out, "Logged in. Give the stub to the tool:\n\n%s\n", mcpSetup(name, address, stub))
+	return err
 }
 
 // keys unlocks the database and derives what the proxy needs from it.
@@ -741,4 +791,44 @@ func readSecret() ([]byte, error) {
 		return nil, fmt.Errorf("read stdin: %w", err)
 	}
 	return value, nil
+}
+
+// readMCPCallback asks for the browser's final URL; no local HTTP server is started.
+// The SDK validates state and issuer after this function returns.
+func (a App) readMCPCallback(_ context.Context, args *auth.AuthorizationArgs) (*auth.AuthorizationResult, error) {
+	if _, err := fmt.Fprintf(a.Out, "Open this page and approve the login:\n\n%s\n\n", args.URL); err != nil {
+		return nil, err
+	}
+	answer, err := a.Ask("The localhost callback page will not load. Paste its complete address from the browser: ", false)
+	if err != nil {
+		return nil, err
+	}
+	callback, err := url.Parse(strings.TrimSpace(string(answer)))
+	if err != nil || callback.Scheme+"://"+callback.Host+callback.Path != oauth.MCPRedirectURL || callback.User != nil || callback.Fragment != "" {
+		return nil, errors.New("paste the complete MCP callback address from the browser")
+	}
+	query := callback.Query()
+	if query.Get("error") != "" || query.Get("code") == "" {
+		return nil, errors.New("MCP authorization failed or returned no code")
+	}
+	return &auth.AuthorizationResult{Code: query.Get("code"), State: query.Get("state"), Iss: query.Get("iss")}, nil
+}
+
+// mcpSetup prints additions to the client's existing configuration, never real credentials.
+func mcpSetup(name, address, stub string) string {
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+	return fmt.Sprintf(`Claude Code:
+claude mcp add -s user --transport http %s %s --header %s
+
+Codex: add to ~/.codex/config.toml
+[mcp_servers.%s]
+url = %q
+http_headers = { Authorization = %q }
+
+OpenCode v2: merge into opencode.json
+{"mcp":{"servers":{%q:{"type":"remote","url":%q,"oauth":false,"headers":{"Authorization":%q}}}}}
+
+The clients must trust the Clavis CA and use the Clavis HTTPS proxy.
+`, name, quote(address), quote("Authorization: Bearer "+stub),
+		name, address, "Bearer "+stub, name, address, "Bearer "+stub)
 }
