@@ -95,6 +95,18 @@ export GH_TOKEN=clavis_stub_github_…           # the stub that import printed
 Run `claude`, `codex` or `gh` as usual. The first request brings up a dialog on
 the host.
 
+## Run at login
+
+`serve` starts locked and asks nothing until the first connection arrives. Then it unlocks through
+dialogs, trying the slots in order: security keys first, with a PIN prompt if the slot requires one and
+a touch notification, then the passphrase. A key that is not plugged in is skipped. The dialogs appear
+whether `serve` runs as a service or from a terminal.
+
+- Linux: copy [contrib/clavisd.service](contrib/clavisd.service) to `~/.config/systemd/user/`, then
+  `systemctl --user enable --now clavisd`.
+- macOS: copy [contrib/com.clavis.clavisd.plist](contrib/com.clavis.clavisd.plist) to
+  `~/Library/LaunchAgents/`, then `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.clavis.clavisd.plist`.
+
 ## Examples
 
 A request from the VM with a stub in it:
