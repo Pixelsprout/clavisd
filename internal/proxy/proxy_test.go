@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -57,12 +58,13 @@ func (u *upstream) received() []string {
 
 // fixture is a running proxy with one secret, and a client that goes through it.
 type fixture struct {
-	proxy  *Proxy       // the proxy under test
-	dbPath string       // database file of the proxy
-	client *http.Client // sends requests through the proxy and trusts its CA
-	bound  *upstream    // the secret is bound to this server only
-	stub   string       // the stub that get sends
-	asked  int          // number of dialogs shown
+	proxy  *Proxy         // the proxy under test
+	dbPath string         // database file of the proxy
+	client *http.Client   // sends requests through the proxy and trusts its CA
+	roots  *x509.CertPool // the proxy's CA, which the client trusts
+	bound  *upstream      // the secret is bound to this server only
+	stub   string         // the stub that get sends
+	asked  int            // number of dialogs shown
 }
 
 // newFixture starts a proxy whose dialog always gives answer.
@@ -104,26 +106,30 @@ func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 		// httptest servers share one certificate, so this trusts every upstream.
 		Transport: f.bound.Client().Transport.(*http.Transport),
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.proxy.Handler().ServeHTTP(w, r)
-	}))
 	t.Cleanup(func() {
-		server.Close()
 		if err := st.Close(); err != nil {
 			t.Error(err)
 		}
 	})
+	f.roots = x509.NewCertPool()
+	f.roots.AppendCertsFromPEM(certPEM)
+	f.serve(t)
+	return f
+}
+
+// serve starts a proxy server from f.proxy as it is now, and points the client at it.
+func (f *fixture) serve(t testing.TB) {
+	t.Helper()
+	server := httptest.NewServer(f.proxy.Handler())
+	t.Cleanup(server.Close)
 	proxyURL, err := url.Parse(server.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(certPEM)
 	f.client = &http.Client{Transport: &http.Transport{
 		Proxy:           http.ProxyURL(proxyURL),
-		TLSClientConfig: &tls.Config{RootCAs: roots},
+		TLSClientConfig: &tls.Config{RootCAs: f.roots},
 	}}
-	return f
 }
 
 // get sends the stub as a bearer token and returns the status, or 0 if the request failed.
@@ -278,8 +284,41 @@ func TestFilledSecretIsNeverShownOrStored(t *testing.T) {
 func TestUpstreamCertificateIsVerified(t *testing.T) {
 	f := newFixture(t, prompt.AllowOnce)
 	f.proxy.Transport = nil // the host's root CAs do not trust the test server
+	f.serve(t)
 	f.get(t, f.bound.URL, false)
 	if got := f.bound.received(); len(got) != 0 {
 		t.Fatalf("secret sent to an unverified server: %q", got)
+	}
+}
+
+func TestAClientThatGivesUpCancelsItsDialog(t *testing.T) {
+	f := newFixture(t, prompt.AllowOnce)
+	dialogEnded := make(chan error, 1)
+	f.proxy.Ask = func(ctx context.Context, _ prompt.Request) (prompt.Decision, error) {
+		<-ctx.Done() // the client hangs up first
+		dialogEnded <- ctx.Err()
+		return prompt.Deny, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	// A POST: the server watches the connection only once the body is read, which bufferBody does.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.bound.URL, strings.NewReader(`{"model":"x"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+f.stub)
+	if _, err := f.client.Do(req); err == nil { //nolint:bodyclose // never answered
+		t.Fatal("answered without a decision")
+	}
+	select {
+	case err := <-dialogEnded:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("dialog ended with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dialog outlived the client")
+	}
+	if got := f.bound.received(); len(got) != 0 {
+		t.Fatalf("forwarded for a client that left: %q", got)
 	}
 }

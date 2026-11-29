@@ -2,18 +2,19 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"slices"
 	"sync"
 	"time"
-
-	"github.com/elazarl/goproxy"
 
 	"github.com/reznik99/clavisd/internal/crypto"
 	"github.com/reznik99/clavisd/internal/oauth"
@@ -27,60 +28,121 @@ var (
 
 	// errTimeout means that nobody answered the dialog in time.
 	errTimeout = errors.New("approval timed out")
+
+	// errClientGone means that the client gave up while its request waited for approval.
+	errClientGone = errors.New("client gave up")
 )
 
-// Proxy is the state of the daemon. Set the exported fields, then call Handler.
+// maxBufferedBody is the largest request body kept in memory, the Anthropic API's own limit. Larger bodies stream.
+const maxBufferedBody = 32 << 20
+
+// Proxy is the state of the daemon. Set the exported fields, then call Handler once.
 type Proxy struct {
-	Store     *store.Store                                                   // secrets and the audit log
-	DBEK      []byte                                                         // decrypts secrets
-	AuditKey  []byte                                                         // authenticates audit entries
-	CA        tls.Certificate                                                // signs the certificates that clients see
-	Ask       func(context.Context, prompt.Request) (prompt.Decision, error) // shows the approval dialog
-	Transport *http.Transport                                                // reaches the real servers; nil uses the host's root CAs
-	Providers map[string]oauth.Provider                                      // where to refresh each login, by secret name
-	// Unlock supplies DBEK, AuditKey and CA on the first connection, when they are not set already.
+	Store        *store.Store                // secrets and the audit log
+	DBEK         []byte                      // decrypts secrets
+	AuditKey     []byte                      // authenticates audit entries
+	Transport    *http.Transport             // sends requests upstream; nil means direct connections with the system roots
+	Providers    map[string]oauth.Provider   // where to refresh each login, by secret name
+	CA           tls.Certificate             // signs the certificates that clients see
+	certificates map[string]*tls.Certificate // the certificate of each host clients connected to, signed by the CA
+	grants       sync.Map                    // secrets approved until restart, by name
+	dialogMu     sync.Mutex                  // one dialog at a time
+	refreshMu    sync.Mutex                  // one token refresh at a time
+	certsMu      sync.Mutex                  // guards signed
+	unlockMu     sync.Mutex                  // one unlock at a time
+	// Unlock supplies DBEK, AuditKey and CA on the first connection; nil when they are set directly.
 	Unlock func(context.Context) (dbek, auditKey []byte, ca tls.Certificate, err error)
-
-	unlock sync.Mutex // one unlock at a time
-
-	dialog  sync.Mutex                  // one dialog at a time
-	grants  sync.Map                    // secrets approved until restart, by name
-	refresh sync.Mutex                  // one token refresh at a time
-	certs   sync.Mutex                  // guards signed
-	signed  map[string]*tls.Certificate // the certificate of each host clients connected to, signed by the CA
+	// Shows the approval dialog
+	Ask func(context.Context, prompt.Request) (prompt.Decision, error)
 }
 
 // Handler returns the HTTP proxy that clients connect to.
 func (p *Proxy) Handler() http.Handler {
-	gp := goproxy.NewProxyHttpServer()
-	gp.Tr = p.Transport
-	if gp.Tr == nil {
-		gp.Tr = http.DefaultTransport.(*http.Transport).Clone()
-		gp.Tr.Proxy = nil
+	transport := p.Transport
+	if transport == nil {
+		transport = http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = nil
 	}
-	// Every connection is decrypted: a stub can be in any request.
-	mitm := &goproxy.ConnectAction{Action: goproxy.ConnectMitm, TLSConfig: p.tlsConfig}
-	gp.OnRequest().HandleConnectFunc(func(host string, ctx *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
-		if err := p.unlocked(ctx.Req.Context()); err != nil {
-			slog.Warn("Connection refused, database locked", "host", host, "error", err)
-			return goproxy.RejectConnect, host
+	errorLog := slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn)
+
+	// forward sends a request to its host and copies the answer back.
+	forward := &httputil.ReverseProxy{
+		Rewrite:   func(r *httputil.ProxyRequest) { r.Out.URL.RawQuery = r.In.URL.RawQuery },
+		Transport: transport,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if !errors.Is(err, context.Canceled) {
+				slog.Warn("Upstream request failed", "method", r.Method, "host", r.URL.Host, "error", err)
+			}
+			http.Error(w, "clavis: "+http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
+		},
+	}
+
+	// inner serves the requests inside the TLS tunnels. connect feeds it the decrypted connections.
+	decrypted := &connListener{conns: make(chan net.Conn)}
+	inner := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.URL.Scheme, r.URL.Host = "https", r.Host
+			p.serve(w, r, forward)
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          errorLog,
+	}
+	go func() { _ = inner.Serve(decrypted) }()
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			p.connect(w, r, decrypted)
+			return
 		}
-		return mitm, host
+		p.serve(w, r, forward)
 	})
-	gp.OnRequest().DoFunc(func(req *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
-		answer, err := p.interceptTokenRefresh(req)
-		if err != nil {
-			return req, blockedResponse(req, err)
-		}
-		if answer != nil {
-			return req, answer
-		}
-		if err := p.handleRequest(req); err != nil {
-			return req, blockedResponse(req, err)
-		}
-		return req, nil
-	})
-	return gp
+}
+
+// connect answers a CONNECT, starts TLS on the connection with a certificate for the host, and hands it
+// to the inner server.
+func (p *Proxy) connect(w http.ResponseWriter, r *http.Request, decrypted *connListener) {
+	if err := p.unlocked(r.Context()); err != nil {
+		slog.Warn("Connection refused, database locked", "host", r.Host, "error", err)
+		http.Error(w, "clavis: locked", http.StatusServiceUnavailable)
+		return
+	}
+	config, err := p.tlsConfig(r.Host)
+	if err != nil {
+		slog.Error("Connection refused", "host", r.Host, "error", err)
+		http.Error(w, "clavis: "+http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
+		return
+	}
+	conn, _, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		slog.Error("Connection refused", "host", r.Host, "error", err)
+		http.Error(w, "clavis: "+http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	// After the 200 the client starts TLS.
+	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		_ = conn.Close()
+		return
+	}
+	decrypted.conns <- tls.Server(conn, config)
+}
+
+// serve answers a request itself when it is a token refresh, or fills its stubs and forwards it.
+func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, forward http.Handler) {
+	answer, err := p.interceptTokenRefresh(r)
+	if err != nil {
+		blocked(w, r, err)
+		return
+	}
+	if answer != nil {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(answer)
+		return
+	}
+	if err := p.handleRequest(r); err != nil {
+		blocked(w, r, err)
+		return
+	}
+	forward.ServeHTTP(w, r)
 }
 
 // handleRequest swaps the stubs in req for their secrets.
@@ -88,8 +150,18 @@ func (p *Proxy) handleRequest(req *http.Request) error {
 	host := store.HostOf(req.URL)
 	logger := slog.With("method", req.Method, "host", host)
 
+	stubs := findStubs(req)
+	if len(stubs) == 0 {
+		return nil
+	}
+	// Read before the wait: the server notices a client that hangs up only once the body is consumed, and
+	// a body in memory can be resent if the upstream connection drops.
+	if err := bufferBody(req); err != nil {
+		return fmt.Errorf("read request body: %w", err)
+	}
+
 	var approved []store.Secret
-	for _, stub := range findStubs(req) {
+	for _, stub := range stubs {
 		sec, err := p.Store.GetSecretByStub(req.Context(), stub)
 		if errors.Is(err, store.ErrNotFound) {
 			logger.Warn("Unknown stub, left unfilled")
@@ -137,49 +209,52 @@ func (p *Proxy) getSecretValue(ctx context.Context, sec store.Secret) (string, e
 	return login.AccessToken, nil
 }
 
-// blockedResponse logs why a request is blocked and returns the response that the client gets in its place.
-func blockedResponse(req *http.Request, err error) *http.Response {
-	status := http.StatusInternalServerError
-	level := slog.LevelError
+// blocked logs why a request is blocked and answers the client with the status alone.
+func blocked(w http.ResponseWriter, req *http.Request, err error) {
+	status, level := http.StatusInternalServerError, slog.LevelError
 	switch {
 	case errors.Is(err, errDenied):
 		status, level = http.StatusForbidden, slog.LevelInfo
 	case errors.Is(err, errTimeout):
 		status, level = http.StatusGatewayTimeout, slog.LevelInfo
+	case errors.Is(err, errClientGone):
+		level = slog.LevelDebug // nobody is there to read the answer
 	}
 	slog.Log(req.Context(), level, "Request blocked", "method", req.Method, "host", req.URL.Host, "status", status, "error", err)
 	// The client gets the status only. The cause stays in the log.
-	return goproxy.NewResponse(req, goproxy.ContentTypeText, status, "clavis: "+http.StatusText(status)+"\n")
+	http.Error(w, "clavis: "+http.StatusText(status), status)
 }
 
-// tlsConfig serves the decrypted connection to host with a certificate for it. One certificate per host
-// lasts the process, short of its expiry.
-func (p *Proxy) tlsConfig(host string, _ *goproxy.ProxyCtx) (*tls.Config, error) {
+// tlsConfig returns the TLS config for host: a certificate signed by the CA, one per host, kept until it nears expiry.
+func (p *Proxy) tlsConfig(host string) (*tls.Config, error) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	p.certs.Lock()
-	defer p.certs.Unlock()
-	cert := p.signed[host]
+	p.certsMu.Lock()
+	defer p.certsMu.Unlock()
+	cert := p.certificates[host]
 	if cert == nil || cert.Leaf.NotAfter.Before(time.Now().Add(time.Hour)) {
 		var err error
-		if cert, err = crypto.SignHost(p.CA, host); err != nil {
+		if cert, err = crypto.IssueCertificate(p.CA, host); err != nil {
 			return nil, fmt.Errorf("sign certificate for %s: %w", host, err)
 		}
-		if p.signed == nil {
-			p.signed = map[string]*tls.Certificate{}
+		if p.certificates == nil {
+			p.certificates = map[string]*tls.Certificate{}
 		}
-		p.signed[host] = cert
+		p.certificates[host] = cert
 	}
-	return &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12}, nil
+	return &tls.Config{
+		Certificates: []tls.Certificate{*cert},
+		NextProtos:   []string{"h2", "http/1.1"},
+		MinVersion:   tls.VersionTLS12,
+	}, nil
 }
 
-// unlocked makes sure the keys are in memory, through Unlock on the first connection: that is when the
-// user is asked. Connections that arrive meanwhile wait for the same answer; after a failure the next one
-// asks again.
+// unlocked loads the keys through Unlock on the first connection. Later connections wait for that answer;
+// a failed unlock is retried by the next connection.
 func (p *Proxy) unlocked(ctx context.Context) error {
-	p.unlock.Lock()
-	defer p.unlock.Unlock()
+	p.unlockMu.Lock()
+	defer p.unlockMu.Unlock()
 	if p.DBEK != nil {
 		return nil
 	}
@@ -190,3 +265,34 @@ func (p *Proxy) unlocked(ctx context.Context) error {
 	p.DBEK, p.AuditKey, p.CA = dbek, auditKey, ca
 	return nil
 }
+
+// bufferBody reads the body into memory and makes it replayable, unless it is too big. See handleRequest.
+func bufferBody(req *http.Request) error {
+	if req.Body == nil || req.Body == http.NoBody || req.ContentLength > maxBufferedBody {
+		return nil
+	}
+	var buf bytes.Buffer
+	if req.ContentLength > 0 {
+		buf.Grow(int(req.ContentLength) + 1) //nolint:gosec // at most maxBufferedBody
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(req.Body, maxBufferedBody+1)); err != nil {
+		return err
+	}
+	if buf.Len() > maxBufferedBody {
+		// A chunked body, too big to keep: what was read is put back in front of the rest.
+		req.Body = io.NopCloser(io.MultiReader(&buf, req.Body))
+		return nil
+	}
+	body := buf.Bytes()
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+	req.ContentLength, req.TransferEncoding = int64(len(body)), nil
+	return nil
+}
+
+// connListener is the inner server's listener: a channel instead of a port, fed by connect. It never closes.
+type connListener struct{ conns chan net.Conn }
+
+func (l *connListener) Accept() (net.Conn, error) { return <-l.conns, nil }
+func (l *connListener) Close() error              { return nil }
+func (l *connListener) Addr() net.Addr            { return &net.TCPAddr{} }

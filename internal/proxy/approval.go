@@ -27,8 +27,8 @@ func (p *Proxy) approve(req *http.Request, sec store.Secret) prompt.Decision {
 		return sessionGrant
 	}
 
-	p.dialog.Lock()
-	defer p.dialog.Unlock()
+	p.dialogMu.Lock()
+	defer p.dialogMu.Unlock()
 	// The dialog that this request waited behind may have granted it.
 	if _, ok := p.grants.Load(grant); ok {
 		return sessionGrant

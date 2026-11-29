@@ -23,7 +23,7 @@ func TestOpenNeedsTheSameAssociatedData(t *testing.T) {
 	}
 }
 
-func TestSignHostIsTrustedThroughTheCA(t *testing.T) {
+func TestIssuedCertificateIsTrustedThroughTheCA(t *testing.T) {
 	certPEM, keyPEM, err := GenerateCA()
 	if err != nil {
 		t.Fatal(err)
@@ -32,7 +32,7 @@ func TestSignHostIsTrustedThroughTheCA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cert, err := SignHost(ca, "api.github.com")
+	cert, err := IssueCertificate(ca, "api.github.com")
 	if err != nil {
 		t.Fatal(err)
 	}

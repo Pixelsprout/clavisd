@@ -11,8 +11,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/elazarl/goproxy"
-
 	"github.com/reznik99/clavisd/internal/oauth"
 	"github.com/reznik99/clavisd/internal/store"
 )
@@ -22,9 +20,9 @@ const (
 	maxRefreshBody = 64 << 10        // far above the size of a real token request
 )
 
-// interceptTokenRefresh replies to a token refresh from a client with stub tokens, so the refresh never reaches the provider.
-// It returns nil if req is not a token refresh.
-func (p *Proxy) interceptTokenRefresh(req *http.Request) (*http.Response, error) {
+// interceptTokenRefresh answers a token refresh from a client with stub tokens as JSON, so the refresh never
+// reaches the provider. It returns nil if req is not a token refresh.
+func (p *Proxy) interceptTokenRefresh(req *http.Request) ([]byte, error) {
 	// The size is checked before the body is read, so a long body is never read.
 	if req.Method != http.MethodPost || req.URL.Scheme != "https" || req.ContentLength <= 0 || req.ContentLength > maxRefreshBody {
 		return nil, nil
@@ -60,7 +58,7 @@ func (p *Proxy) interceptTokenRefresh(req *http.Request) (*http.Response, error)
 			return nil, fmt.Errorf("encode stub tokens: %w", err)
 		}
 		slog.Info("Token refresh intercepted", "login", name)
-		return goproxy.NewResponse(req, "application/json", http.StatusOK, string(answer)), nil
+		return answer, nil
 	}
 	return nil, nil
 }
@@ -95,8 +93,8 @@ func (p *Proxy) decryptLogin(sec store.Secret) (oauth.Login, error) {
 // refreshLogin gets a new access token from the provider and stores the new login.
 func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, error) {
 	// One at a time: a second refresh with the same refresh token would fail.
-	p.refresh.Lock()
-	defer p.refresh.Unlock()
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
 	sec, err := p.Store.GetSecretByName(ctx, name)
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("load login: %w", err)

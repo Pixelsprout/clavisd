@@ -119,9 +119,9 @@ func GenerateCA() (certPEM, keyPEM []byte, err error) {
 		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), nil
 }
 
-// SignHost returns a certificate for host signed by the CA, so a client that trusts the CA accepts it for
-// host. A year is well inside the 825 days Apple allows a server certificate.
-func SignHost(ca tls.Certificate, host string) (*tls.Certificate, error) {
+// IssueCertificate returns a certificate for host issued by the CA, so a client that trusts the CA accepts
+// it for host. A year is well inside the 825 days Apple allows a server certificate.
+func IssueCertificate(ca tls.Certificate, host string) (*tls.Certificate, error) {
 	issuer, err := x509.ParseCertificate(ca.Certificate[0])
 	if err != nil {
 		return nil, fmt.Errorf("parse CA certificate: %w", err)
