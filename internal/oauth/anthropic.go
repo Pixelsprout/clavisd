@@ -28,7 +28,7 @@ var Anthropic = Provider{
 	ClientID:     "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
 	AuthorizeURL: "https://claude.com/cai/oauth/authorize?code=true",
 	TokenURL:     "https://platform.claude.com/v1/oauth/token",
-	RedirectURL:  "https://platform.claude.com/oauth/code/callback",
+	RedirectURL:  "http://localhost:8178/callback",
 	Scopes:       anthropicScopes,
 	Hosts:        []string{"api.anthropic.com", "mcp-proxy.anthropic.com"},
 	Setup:        claudeCredentialsFile,

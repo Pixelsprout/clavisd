@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,16 +45,16 @@ var (
 
 // App runs the clavisd commands. Tests replace the terminal with their own functions.
 type App struct {
-	Version     string                                            // shown at startup
-	DBPath      string                                            // database file
-	Store       *store.Store                                      // open database; every command except Init needs it
-	Providers   map[string]oauth.Provider                         // OAuth providers of the login command, by name
-	MCPClient   *http.Client                                      // optional HTTP client for MCP login
-	Ask         func(label string, isHidden bool) ([]byte, error) // asks on the terminal; a hidden answer is not shown
-	ReadSecret  func() ([]byte, error)                            // reads the secret to import
-	Out         io.Writer                                         // where command output goes
-	Interactive bool                                              // a terminal is attached: missing flags are asked for
-	Notify      func(text string) func()                          // shows guidance until the returned function is called; nil means stderr
+	Version     string                                                                 // shown at startup
+	DBPath      string                                                                 // database file
+	Store       *store.Store                                                           // open database; every command except Init needs it
+	Providers   map[string]oauth.Provider                                              // OAuth providers of the login command, by name
+	MCPClient   *http.Client                                                           // optional HTTP client for MCP login
+	Ask         func(ctx context.Context, label string, isHidden bool) ([]byte, error) // asks on the terminal; a hidden answer is not shown
+	ReadSecret  func() ([]byte, error)                                                 // reads the secret to import
+	Out         io.Writer                                                              // where command output goes
+	Interactive bool                                                                   // a terminal is attached: missing flags are asked for
+	Notify      func(text string) func()                                               // shows guidance until the returned function is called; nil means stderr
 }
 
 // Default wires the App to the terminal. CLAVIS_DB overrides the database path.
@@ -156,7 +157,7 @@ func (a App) Revoke(ctx context.Context, id int64) error {
 		for _, sl := range slots {
 			names = append(names, fmt.Sprintf("%d  %s  %s", sl.ID, sl.Backend, sl.Label))
 		}
-		choice, err := a.choose("Which slot?", names)
+		choice, err := a.choose(ctx, "Which slot?", names)
 		if err != nil {
 			return err
 		}
@@ -180,11 +181,11 @@ func (a App) Revoke(ctx context.Context, id int64) error {
 
 // Import stores a secret and prints the stub to use in its place.
 func (a App) Import(ctx context.Context, name, hosts string) error {
-	name, err := a.fill(name, "name", "Secret name")
+	name, err := a.fill(ctx, name, "name", "Secret name")
 	if err != nil {
 		return err
 	}
-	hosts, err = a.fill(hosts, "hosts", "Hosts it may be sent to, comma-separated")
+	hosts, err = a.fill(ctx, hosts, "hosts", "Hosts it may be sent to, comma-separated")
 	if err != nil {
 		return err
 	}
@@ -246,7 +247,7 @@ func (a App) List(ctx context.Context) error {
 func (a App) Login(ctx context.Context, name string) error {
 	valid := slices.Sorted(maps.Keys(a.Providers))
 	if name == "" {
-		choice, err := a.choose("Which provider?", valid)
+		choice, err := a.choose(ctx, "Which provider?", valid)
 		if err != nil {
 			return err
 		}
@@ -271,33 +272,13 @@ func (a App) Login(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("build login URL: %w", err)
 	}
-	if _, err := fmt.Fprintf(a.Out, "Open this page and approve the login:\n\n%s\n\n", loginURL); err != nil {
-		return fmt.Errorf("print login URL: %w", err)
-	}
-	// The code is shown: it works once, and only together with the verifier, which never leaves this process.
-	answer, err := a.Ask("Paste the code from the page, or the address of the page if it does not load: ", false)
+	callback, err := a.readLoginCallback(ctx, loginURL, provider.RedirectURL)
 	if err != nil {
-		return fmt.Errorf("read code: %w", err)
-	}
-	pasted := strings.TrimSpace(string(answer))
-
-	// A page shows the code as "code#state".
-	code, pastedState, _ := strings.Cut(pasted, "#")
-	// A redirect to this machine has the code and the state in its address.
-	if strings.HasPrefix(pasted, "http") {
-		redirect, err := url.Parse(pasted)
-		if err != nil {
-			return fmt.Errorf("parse pasted address: %w", err)
-		}
-		code = redirect.Query().Get("code")
-		pastedState = redirect.Query().Get("state")
-	}
-	if pastedState != "" && pastedState != state {
-		return errors.New("the code is from another login attempt")
+		return err
 	}
 
 	client := &http.Client{Timeout: 30 * time.Second}
-	login, err := provider.ExchangeCode(ctx, client, code, state, verifier)
+	login, err := provider.ExchangeCode(ctx, client, callback.Get("code"), state, verifier)
 	if err != nil {
 		return fmt.Errorf("log in: %w", err)
 	}
@@ -325,7 +306,7 @@ func (a App) LoginMCP(ctx context.Context, name, address, scope string) error {
 	if err != nil || server.Scheme != "https" || server.Hostname() == "" || server.User != nil || server.Fragment != "" {
 		return errors.New("MCP URL must use HTTPS, with no user information or fragment")
 	}
-	name, err = a.fill(name, "name", "MCP connection name")
+	name, err = a.fill(ctx, name, "name", "MCP connection name")
 	if err != nil {
 		return err
 	}
@@ -399,7 +380,7 @@ func (a App) Delete(ctx context.Context, name string) error {
 		for _, sec := range secrets {
 			names = append(names, sec.Name+"  "+strings.Join(sec.Hosts, ","))
 		}
-		choice, err := a.choose("Which secret?", names)
+		choice, err := a.choose(ctx, "Which secret?", names)
 		if err != nil {
 			return err
 		}
@@ -434,7 +415,9 @@ func (a App) Serve(ctx context.Context, listen string) error {
 	}
 	// The database stays locked until the first connection, so nothing is asked at startup. The unlock is
 	// asked in dialogs: by then nobody is watching the terminal serve was started from, if it had one.
-	a.Ask = func(label string, _ bool) ([]byte, error) { return prompt.Password(strings.TrimSuffix(label, ": ")) }
+	a.Ask = func(_ context.Context, label string, _ bool) ([]byte, error) {
+		return prompt.Password(strings.TrimSuffix(label, ": "))
+	}
 	a.Notify = prompt.Notice
 	p := &proxy.Proxy{Store: a.Store, Unlock: a.keys, Ask: prompt.Ask, Providers: a.Providers}
 	slog.Info("Clavis "+a.Version+" listening", "addr", listen)
@@ -487,14 +470,14 @@ func (a App) Audit(ctx context.Context) error {
 
 // fill returns the flag's value, or asks for it when a terminal is attached. Without one, a missing flag
 // is an error, so a script fails instead of hanging on a prompt.
-func (a App) fill(value, flag, label string) (string, error) {
+func (a App) fill(ctx context.Context, value, flag, label string) (string, error) {
 	if value != "" {
 		return value, nil
 	}
 	if !a.Interactive {
 		return "", fmt.Errorf("missing --%s", flag)
 	}
-	answer, err := a.Ask(label+": ", false)
+	answer, err := a.Ask(ctx, label+": ", false)
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", flag, err)
 	}
@@ -505,7 +488,7 @@ func (a App) fill(value, flag, label string) (string, error) {
 }
 
 // choose asks the user to pick one of options by number, on the terminal. The first is the default.
-func (a App) choose(label string, options []string) (int, error) {
+func (a App) choose(ctx context.Context, label string, options []string) (int, error) {
 	if !a.Interactive {
 		// A script gets the only option; with more it has to say which, so it is told how.
 		if len(options) == 1 {
@@ -519,7 +502,7 @@ func (a App) choose(label string, options []string) (int, error) {
 		fmt.Fprintf(&menu, "  %d) %s\n", i+1, option)
 	}
 	menu.WriteString("Choice [1]: ")
-	answer, err := a.Ask(menu.String(), false)
+	answer, err := a.Ask(ctx, menu.String(), false)
 	if err != nil {
 		return 0, fmt.Errorf("read choice: %w", err)
 	}
@@ -538,7 +521,7 @@ func (a App) choose(label string, options []string) (int, error) {
 // generate makes the passphrase instead of asking for it, and prints it once.
 func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []byte, existing []store.Slot) (store.Slot, error) {
 	if backend == "" {
-		choice, err := a.choose("What wraps the master key?", []string{"a passphrase", "a FIDO2 security key"})
+		choice, err := a.choose(ctx, "What wraps the master key?", []string{"a passphrase", "a FIDO2 security key"})
 		if err != nil {
 			return store.Slot{}, err
 		}
@@ -559,7 +542,7 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 			if _, err := fmt.Fprintf(a.Out, "Recovery passphrase, shown once:\n\n  %s\n\n", passphrase); err != nil {
 				return store.Slot{}, fmt.Errorf("print passphrase: %w", err)
 			}
-		} else if passphrase, err = a.newPassphrase(); err != nil {
+		} else if passphrase, err = a.newPassphrase(ctx); err != nil {
 			return store.Slot{}, err
 		}
 		slot.Label = "passphrase"
@@ -576,7 +559,7 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		for _, d := range devices {
 			names = append(names, d.Name+"  "+d.Description+"  "+d.Path)
 		}
-		choice, err := a.choose("Which key?", names)
+		choice, err := a.choose(ctx, "Which key?", names)
 		if err != nil {
 			return store.Slot{}, err
 		}
@@ -584,7 +567,7 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		slot.Label = device.Name
 		if a.Interactive {
 			// Two keys of one model look the same; a name tells them apart in slots.
-			answer, err := a.Ask("(Optional) Name for this key: ", false)
+			answer, err := a.Ask(ctx, "(Optional) Name for this key: ", false)
 			if err != nil {
 				return store.Slot{}, fmt.Errorf("read name: %w", err)
 			}
@@ -595,13 +578,13 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		// The unlock policy is fixed at enrolment: the secret differs with and without the PIN.
 		var pin []byte
 		if device.PIN {
-			choice, err := a.choose("Unlock with", []string{"PIN + touch", "Touch only"})
+			choice, err := a.choose(ctx, "Unlock with", []string{"PIN + touch", "Touch only"})
 			if err != nil {
 				return store.Slot{}, err
 			}
 			slot.PIN = choice == 0
 			// A key with a PIN may want it to make the credential, whatever the policy.
-			if pin, err = a.Ask("PIN for "+slot.Label+": ", true); err != nil {
+			if pin, err = a.Ask(ctx, "PIN for "+slot.Label+": ", true); err != nil {
 				return store.Slot{}, fmt.Errorf("read PIN: %w", err)
 			}
 			defer clear(pin)
@@ -631,12 +614,12 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 }
 
 // newPassphrase asks for a passphrase twice.
-func (a App) newPassphrase() ([]byte, error) {
-	passphrase, err := a.Ask("New passphrase: ", true)
+func (a App) newPassphrase(ctx context.Context) ([]byte, error) {
+	passphrase, err := a.Ask(ctx, "New passphrase: ", true)
 	if err != nil {
 		return nil, fmt.Errorf("read passphrase: %w", err)
 	}
-	repeat, err := a.Ask("Repeat passphrase: ", true)
+	repeat, err := a.Ask(ctx, "Repeat passphrase: ", true)
 	if err != nil {
 		return nil, fmt.Errorf("read passphrase: %w", err)
 	}
@@ -650,7 +633,7 @@ func (a App) newPassphrase() ([]byte, error) {
 func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte) ([]byte, error) {
 	switch slot.Backend {
 	case store.BackendPassphrase:
-		passphrase, err := a.Ask("Passphrase: ", true)
+		passphrase, err := a.Ask(ctx, "Passphrase: ", true)
 		if err != nil {
 			return nil, fmt.Errorf("read passphrase: %w", err)
 		}
@@ -665,7 +648,7 @@ func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte) ([]by
 		if !slot.PIN {
 			pin = nil
 		} else if pin == nil {
-			if pin, err = a.Ask("PIN for "+slot.Label+": ", true); err != nil {
+			if pin, err = a.Ask(ctx, "PIN for "+slot.Label+": ", true); err != nil {
 				return nil, fmt.Errorf("read PIN: %w", err)
 			}
 			defer clear(pin)
@@ -755,7 +738,10 @@ func (a App) notice(text string) func() {
 }
 
 // readTTY reads one line from the terminal, so stdin stays free for a piped secret. A hidden line is not shown.
-func readTTY(label string, isHidden bool) (_ []byte, err error) {
+func readTTY(ctx context.Context, label string, isHidden bool) (_ []byte, err error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open terminal: %w", err)
@@ -765,7 +751,16 @@ func readTTY(label string, isHidden bool) (_ []byte, err error) {
 		return nil, fmt.Errorf("write prompt: %w", err)
 	}
 	if !isHidden {
+		// A deadline lets cancellation stop the read without leaving a terminal reader behind.
+		if err := tty.SetReadDeadline(time.Time{}); err != nil {
+			return nil, fmt.Errorf("prepare terminal input: %w", err)
+		}
+		stop := context.AfterFunc(ctx, func() { _ = tty.SetReadDeadline(time.Now()) })
+		defer stop()
 		line, err := bufio.NewReader(tty).ReadBytes('\n')
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
 			return nil, fmt.Errorf("read terminal: %w", err)
 		}
@@ -784,7 +779,7 @@ func readTTY(label string, isHidden bool) (_ []byte, err error) {
 // readSecret reads from stdin, never from an argument: arguments show in ps and in shell history.
 func readSecret() ([]byte, error) {
 	if term.IsTerminal(int(os.Stdin.Fd())) {
-		return readTTY("Secret: ", true)
+		return readTTY(context.Background(), "Secret: ", true)
 	}
 	value, err := io.ReadAll(os.Stdin)
 	if err != nil {
@@ -793,25 +788,145 @@ func readSecret() ([]byte, error) {
 	return value, nil
 }
 
-// readMCPCallback asks for the browser's final URL; no local HTTP server is started.
-// The SDK validates state and issuer after this function returns.
-func (a App) readMCPCallback(_ context.Context, args *auth.AuthorizationArgs) (*auth.AuthorizationResult, error) {
-	if _, err := fmt.Fprintf(a.Out, "Open this page and approve the login:\n\n%s\n\n", args.URL); err != nil {
-		return nil, err
-	}
-	answer, err := a.Ask("The localhost callback page will not load. Paste its complete address from the browser: ", false)
+// readMCPCallback receives the browser response. The SDK also validates state and issuer.
+func (a App) readMCPCallback(ctx context.Context, args *auth.AuthorizationArgs) (*auth.AuthorizationResult, error) {
+	query, err := a.readLoginCallback(ctx, args.URL, oauth.MCPRedirectURL)
 	if err != nil {
 		return nil, err
 	}
-	callback, err := url.Parse(strings.TrimSpace(string(answer)))
-	if err != nil || callback.Scheme+"://"+callback.Host+callback.Path != oauth.MCPRedirectURL || callback.User != nil || callback.Fragment != "" {
-		return nil, errors.New("paste the complete MCP callback address from the browser")
-	}
-	query := callback.Query()
-	if query.Get("error") != "" || query.Get("code") == "" {
-		return nil, errors.New("MCP authorization failed or returned no code")
-	}
 	return &auth.AuthorizationResult{Code: query.Get("code"), State: query.Get("state"), Iss: query.Get("iss")}, nil
+}
+
+// readLoginCallback accepts a pasted authorization response, or a browser callback that stops the terminal read.
+func (a App) readLoginCallback(ctx context.Context, loginURL, redirectURL string) (url.Values, error) {
+	login, err := url.Parse(loginURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse login URL: %w", err)
+	}
+	redirect, err := url.Parse(redirectURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse callback URL: %w", err)
+	}
+	state := login.Query().Get("state")
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	authorizationResponse := make(chan url.Values, 1)
+
+	// Bind before showing the URL. A busy port leaves paste input available.
+	var listener net.Listener
+	host := redirect.Hostname()
+	if redirect.Scheme == "http" && (host == "localhost" || net.ParseIP(host).IsLoopback()) {
+		listener, err = new(net.ListenConfig).Listen(ctx, "tcp", redirect.Host)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		say("Callback port unavailable (%v). Paste the code or callback URL after approving login.", err)
+	}
+	if listener != nil {
+		defer func() { _ = listener.Close() }()
+		server := &http.Server{
+			Handler:           receiveLoginCallback(redirect, state, authorizationResponse, cancel),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+		}
+		defer func() {
+			shutdownCtx, stop := context.WithTimeout(context.Background(), time.Second)
+			defer stop()
+			if err := server.Shutdown(shutdownCtx); err != nil {
+				_ = server.Close()
+			}
+		}()
+		go func() {
+			if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+				say("Callback server stopped (%v). Paste the code or callback URL to continue.", err)
+			}
+		}()
+	}
+	say("Open this page and approve the login:\n\n%s\n\nWaiting for the browser callback... You can also paste below.", loginURL)
+	query, err := a.readLoginPaste(ctx, redirect, state)
+	select {
+	case query = <-authorizationResponse:
+		err = nil // the callback cancelled the terminal read
+	default:
+	}
+	if err == nil && query.Get("error") != "" {
+		err = errors.New("authorization failed; run login again")
+	}
+	return query, err
+}
+
+// readLoginPaste accepts a code, code#state, or the full callback URL from the browser.
+func (a App) readLoginPaste(ctx context.Context, redirect *url.URL, state string) (url.Values, error) {
+	answer, err := a.Ask(ctx, "Paste the code or complete callback URL from the browser: ", false)
+	if err != nil {
+		return nil, fmt.Errorf("read code: %w", err)
+	}
+	response := strings.TrimSpace(string(answer))
+	var query url.Values
+	if strings.HasPrefix(response, "http") {
+		callback, err := url.Parse(response)
+		if err != nil || callback.Scheme != redirect.Scheme || callback.Host != redirect.Host || callback.Path != redirect.Path || callback.User != nil {
+			return nil, errors.New("the callback URL does not match this login")
+		}
+		query, err = url.ParseQuery(callback.RawQuery)
+		if err != nil {
+			return nil, errors.New("invalid callback query")
+		}
+	} else {
+		code, pastedState, hasState := strings.Cut(response, "#")
+		if !hasState {
+			pastedState = state // a bare code has no state to check; the exchange still uses PKCE
+		}
+		query = url.Values{"code": {code}, "state": {pastedState}}
+	}
+	return query, validateLoginResponse(query, state)
+}
+
+// validateLoginResponse checks the fields shared by browser callbacks and pasted responses.
+func validateLoginResponse(query url.Values, state string) error {
+	for _, field := range []string{"code", "state", "iss", "error"} {
+		if len(query[field]) > 1 {
+			return fmt.Errorf("duplicate %s in authorization response", field)
+		}
+	}
+	if state == "" || query.Get("state") != state {
+		return errors.New("missing state or response from another login attempt")
+	}
+	if query.Get("code") == "" && query.Get("error") == "" {
+		return errors.New("authorization response has no code")
+	}
+	return nil
+}
+
+// receiveLoginCallback sends the browser's authorization response directly and stops the terminal read.
+func receiveLoginCallback(redirect *url.URL, state string, authorizationResponse chan<- url.Values, cancel context.CancelFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if r.Method != http.MethodGet || r.Host != redirect.Host || r.URL.Path != redirect.Path {
+			http.NotFound(w, r)
+			return
+		}
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || validateLoginResponse(query, state) != nil {
+			http.Error(w, "Invalid login callback. Return to the authorization page.", http.StatusBadRequest)
+			return
+		}
+		select {
+		case authorizationResponse <- query:
+			cancel()
+		default:
+		}
+		if query.Get("error") != "" {
+			http.Error(w, "Authorization failed. Return to the terminal.", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, "<!doctype html><title>Clavis</title><h1>Authorization received</h1><p>You can close this tab and return to the terminal.</p>")
+	})
 }
 
 // mcpSetup prints additions to the client's existing configuration, never real credentials.

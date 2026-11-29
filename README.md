@@ -106,9 +106,23 @@ clavisd login --name linear --url https://mcp.linear.app/mcp
 Clavis uses the official Go MCP SDK to discover OAuth settings and register a public client named Clavis.
 Open the printed URL in your browser.
 Approve access to the service.
-The browser redirects to `http://localhost:8178/callback`, where no web server runs.
-Copy the complete address from the browser, even though the page does not load.
-Paste that address into Clavis.
+The browser redirects to Clavis at `http://localhost:8178/callback`.
+Clavis receives the code automatically and shows a confirmation page.
+Return to the terminal for the client configuration.
+
+OpenAI agent login also receives callbacks automatically at `http://localhost:1455/auth/callback`.
+Anthropic agent login receives callbacks at `http://localhost:8178/callback`.
+Run the browser on the same host as Clavis.
+The callback server listens only on the loopback interface and closes after login.
+Login waits up to five minutes for a callback or pasted response.
+The terminal accepts pasted input while the callback server is running.
+If the browser cannot reach Clavis, copy its complete callback URL into the existing prompt.
+If the callback port is busy, the same prompt remains available.
+No flag or second login attempt is required.
+
+You can paste a code, `code#state`, or the complete callback URL.
+For MCP login, paste the complete callback URL to preserve the state and issuer fields.
+Clavis closes the listener and stops the paste prompt when either input completes login.
 
 Clavis prints a Claude Code command, Codex TOML, and OpenCode v2 JSON.
 Add the configuration for your client inside the VM.

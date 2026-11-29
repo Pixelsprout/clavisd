@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/reznik99/clavisd/internal/crypto"
 	"github.com/reznik99/clavisd/internal/oauth"
@@ -29,7 +31,7 @@ func TestSecretLifecycle(t *testing.T) {
 	var out bytes.Buffer
 	app := App{
 		DBPath:     filepath.Join(t.TempDir(), "clavis.db"),
-		Ask:        func(string, bool) ([]byte, error) { return []byte(passphrase), nil },
+		Ask:        func(context.Context, string, bool) ([]byte, error) { return []byte(passphrase), nil },
 		ReadSecret: func() ([]byte, error) { return []byte("token\n"), nil },
 		Out:        &out,
 	}
@@ -72,6 +74,7 @@ func TestSecretLifecycle(t *testing.T) {
 func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 	ctx := t.Context()
 	var out bytes.Buffer
+	printedLoginURL := captureLoginURL(t)
 
 	// The provider records the token request and answers with real tokens.
 	var request map[string]string
@@ -98,7 +101,7 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 		DBPath:    filepath.Join(t.TempDir(), "clavis.db"),
 		Providers: map[string]oauth.Provider{"acme": acme},
 		Out:       &out,
-		Ask: func(label string, isHidden bool) ([]byte, error) {
+		Ask: func(_ context.Context, label string, isHidden bool) ([]byte, error) {
 			if !strings.HasPrefix(label, "Paste") {
 				return []byte("correct horse"), nil
 			}
@@ -107,7 +110,7 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 			}
 			// The user opens the printed page, approves, and pastes the code that the page shows.
 			var err error
-			if loginURL, err = url.Parse(regexp.MustCompile(`https://\S+`).FindString(out.String())); err != nil {
+			if loginURL, err = url.Parse(printedLoginURL()); err != nil {
 				return nil, err
 			}
 			return []byte("the-code#" + loginURL.Query().Get("state") + "\n"), nil
@@ -148,7 +151,14 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 }
 
 func TestMCPLoginStoresConfigurationAndRejectsInvalidCallbacks(t *testing.T) {
+	for _, input := range []string{"callback", "paste", "both"} {
+		t.Run(input, func(t *testing.T) { testMCPLogin(t, input) })
+	}
+}
+
+func testMCPLogin(t *testing.T, input string) {
 	var out bytes.Buffer
+	printedLoginURL := captureLoginURL(t)
 	var authorization *url.URL
 	callbackCase := "valid"
 	exchanges := 0
@@ -160,7 +170,7 @@ func TestMCPLoginStoresConfigurationAndRejectsInvalidCallbacks(t *testing.T) {
 		case "/.well-known/oauth-protected-resource/mcp":
 			body = `{"resource":"https://mcp.example/mcp","authorization_servers":["https://auth.example"],"scopes_supported":["read","write"]}`
 		case "/.well-known/oauth-authorization-server":
-			body = `{"issuer":"https://auth.example","authorization_endpoint":"https://auth.example/authorize","token_endpoint":"https://auth.example/token","registration_endpoint":"https://auth.example/register","code_challenge_methods_supported":["S256"]}`
+			body = `{"issuer":"https://auth.example","authorization_endpoint":"https://auth.example/authorize","token_endpoint":"https://auth.example/token","registration_endpoint":"https://auth.example/register","code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":true}`
 		case "/register":
 			body = `{"client_id":"registered-client","token_endpoint_auth_method":"none"}`
 		case "/token":
@@ -184,40 +194,96 @@ func TestMCPLoginStoresConfigurationAndRejectsInvalidCallbacks(t *testing.T) {
 		}
 		return &http.Response{StatusCode: status, Status: http.StatusText(status), Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	callbackFor := func(address string) (string, int) {
+		var err error
+		authorization, err = url.Parse(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if authorization.Query().Get("scope") != "read" || authorization.Query().Get("resource") != "https://mcp.example/mcp" {
+			t.Fatalf("authorization URL = %s", authorization)
+		}
+		callback, _ := url.Parse(oauth.MCPRedirectURL)
+		query := url.Values{"code": {"one-use-code"}, "state": {authorization.Query().Get("state")}, "iss": {"https://auth.example"}}
+		status := http.StatusBadRequest
+		switch callbackCase {
+		case "wrong-state":
+			query.Set("state", "wrong")
+		case "missing-state":
+			query.Del("state")
+		case "wrong-redirect":
+			callback.Path = "/wrong"
+			status = http.StatusNotFound
+		case "wrong-issuer":
+			query.Set("iss", "https://other.example")
+			status = http.StatusOK
+		case "missing-issuer":
+			query.Del("iss")
+			status = http.StatusOK
+		case "missing-code":
+			query.Del("code")
+		case "duplicate-state", "duplicate-code", "duplicate-iss":
+			field := strings.TrimPrefix(callbackCase, "duplicate-")
+			query.Add(field, query.Get(field))
+		case "duplicate-error":
+			query["error"] = []string{"access_denied", "access_denied"}
+		case "denied":
+			query.Set("error", "access_denied")
+		default:
+			status = http.StatusOK
+		}
+		callback.RawQuery = query.Encode()
+		return callback.String(), status
+	}
+	visit := func(address string) {
+		if input == "paste" {
+			return
+		}
+		callback, status := callbackFor(address)
+		browser := &http.Client{Timeout: 3 * time.Second}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, callback, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := browser.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, readErr := io.ReadAll(resp.Body)
+		if err := resp.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if readErr != nil || resp.StatusCode != status {
+			t.Fatalf("callback status = %d, want %d: %s, %v", resp.StatusCode, status, page, readErr)
+		}
+		if strings.Contains(string(page), "one-use-code") || strings.Contains(string(page), authorization.Query().Get("state")) {
+			t.Fatal("the callback page contains authorization secrets")
+		}
+		// Invalid callbacks must not consume the login. Cancel the wait after checking their rejection.
+		if status != http.StatusOK && callbackCase != "denied" {
+			cancel()
+		}
+	}
 	app := App{
 		DBPath: filepath.Join(t.TempDir(), "clavis.db"), Out: &out, MCPClient: client,
-		Ask: func(label string, hidden bool) ([]byte, error) {
-			if hidden {
-				return []byte("test passphrase"), nil
+		Ask: func(ctx context.Context, _ string, hidden bool) ([]byte, error) {
+			if !hidden {
+				visit(printedLoginURL())
+				if input == "callback" {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				callback, _ := callbackFor(printedLoginURL())
+				if input == "paste" {
+					if status, _ := visitCallback(t, http.MethodGet, oauth.MCPRedirectURL+"?code=probe&state=wrong", ""); status != http.StatusBadRequest {
+						t.Fatal("callback listener unavailable during paste input")
+					}
+				}
+				return []byte(callback), nil
 			}
-			var err error
-			authorization, err = url.Parse(regexp.MustCompile(`https://\S+`).FindString(out.String()))
-			if err != nil {
-				return nil, err
-			}
-			if authorization.Query().Get("scope") != "read" || authorization.Query().Get("resource") != "https://mcp.example/mcp" {
-				t.Fatalf("authorization URL = %s", authorization)
-			}
-			callback, _ := url.Parse(oauth.MCPRedirectURL)
-			query := url.Values{"code": {"one-use-code"}, "state": {authorization.Query().Get("state")}}
-			switch callbackCase {
-			case "wrong-state":
-				query.Set("state", "wrong")
-			case "missing-state":
-				query.Del("state")
-			case "wrong-redirect":
-				callback.Host = "other.example"
-			case "wrong-issuer":
-				query.Set("iss", "https://other.example")
-			case "missing-code":
-				query.Del("code")
-			case "denied":
-				query.Set("error", "access_denied")
-			case "code-only":
-				return []byte("one-use-code"), nil
-			}
-			callback.RawQuery = query.Encode()
-			return []byte(callback.String()), nil
+			return []byte("test passphrase"), nil
 		},
 	}
 	if err := app.Init(t.Context(), "passphrase"); err != nil {
@@ -236,7 +302,7 @@ func TestMCPLoginStoresConfigurationAndRejectsInvalidCallbacks(t *testing.T) {
 	var originalStub string
 	for range 2 {
 		out.Reset()
-		if err := app.LoginMCP(t.Context(), "example", "https://mcp.example/mcp", "read"); err != nil {
+		if err := app.LoginMCP(ctx, "example", "https://mcp.example/mcp", "read"); err != nil {
 			t.Fatal(err)
 		}
 		sec, err := st.GetSecretByName(t.Context(), "example")
@@ -268,11 +334,19 @@ func TestMCPLoginStoresConfigurationAndRejectsInvalidCallbacks(t *testing.T) {
 			}
 		}
 	}
-	for _, invalid := range []string{"wrong-state", "missing-state", "wrong-redirect", "wrong-issuer", "missing-code", "denied", "code-only"} {
+	if input == "both" {
+		input = "callback"
+	}
+	for _, invalid := range []string{
+		"wrong-state", "missing-state", "wrong-redirect", "wrong-issuer", "missing-issuer", "missing-code", "denied",
+		"duplicate-state", "duplicate-code", "duplicate-iss", "duplicate-error",
+	} {
 		t.Run(invalid, func(t *testing.T) {
 			out.Reset()
+			ctx, cancel = context.WithCancel(t.Context())
+			defer cancel()
 			callbackCase = invalid
-			if err := app.LoginMCP(t.Context(), "example", "https://mcp.example/mcp", "read"); err == nil {
+			if err := app.LoginMCP(ctx, "example", "https://mcp.example/mcp", "read"); err == nil {
 				t.Fatal("accepted invalid callback")
 			}
 			if exchanges != 2 {
@@ -281,11 +355,13 @@ func TestMCPLoginStoresConfigurationAndRejectsInvalidCallbacks(t *testing.T) {
 		})
 	}
 	out.Reset()
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
 	callbackCase = "exchange-error"
-	if err := app.LoginMCP(t.Context(), "example", "https://mcp.example/mcp", "read"); err == nil || strings.Contains(err.Error(), "real-mcp-") {
+	if err := app.LoginMCP(ctx, "example", "https://mcp.example/mcp", "read"); err == nil || strings.Contains(err.Error(), "real-mcp-") {
 		t.Fatalf("token error was not safely reported: %v", err)
 	}
-	if err := app.LoginMCP(t.Context(), "anthropic", "https://mcp.example/mcp", ""); err == nil {
+	if err := app.LoginMCP(ctx, "anthropic", "https://mcp.example/mcp", ""); err == nil {
 		t.Fatal("MCP login accepted an agent provider name")
 	}
 	_, dbek, err := app.unlock(t.Context())
@@ -295,7 +371,7 @@ func TestMCPLoginStoresConfigurationAndRejectsInvalidCallbacks(t *testing.T) {
 	if _, err := st.AddSecret(t.Context(), dbek, store.KindStatic, "static", []string{"mcp.example"}, []byte("existing-static")); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.LoginMCP(t.Context(), "static", "https://mcp.example/mcp", ""); err == nil {
+	if err := app.LoginMCP(ctx, "static", "https://mcp.example/mcp", ""); err == nil {
 		t.Fatal("MCP login replaced a static secret")
 	}
 	// SQLite may keep recently written pages in its WAL.
@@ -309,6 +385,255 @@ func TestMCPLoginStoresConfigurationAndRejectsInvalidCallbacks(t *testing.T) {
 				t.Fatalf("database contains plaintext %q", secret)
 			}
 		}
+	}
+
+}
+
+func TestAgentLoginCallbackAndPaste(t *testing.T) {
+	for name, configured := range oauth.Providers {
+		for _, mode := range []string{"callback", "url", "code", "code-state"} {
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				var out bytes.Buffer
+				printedLoginURL := captureLoginURL(t)
+				var authorization *url.URL
+				idToken := "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"test-account"}}`)) + ".real-signature"
+				provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					fields := map[string]string{}
+					if configured.IsFormExchange {
+						if err := r.ParseForm(); err != nil {
+							t.Error(err)
+						}
+						for key := range r.PostForm {
+							fields[key] = r.PostForm.Get(key)
+						}
+					} else if err := json.NewDecoder(r.Body).Decode(&fields); err != nil {
+						t.Error(err)
+					}
+					challenge := sha256.Sum256([]byte(fields["code_verifier"]))
+					if fields["code"] != "browser-code" || fields["redirect_uri"] != authorization.Query().Get("redirect_uri") ||
+						base64.RawURLEncoding.EncodeToString(challenge[:]) != authorization.Query().Get("code_challenge") {
+						t.Error("the code exchange did not match the browser authorization")
+					}
+					w.Header().Set("Content-Type", "application/json")
+					if err := json.NewEncoder(w).Encode(map[string]any{"access_token": "real-access", "refresh_token": "real-refresh", "id_token": idToken, "expires_in": 3600}); err != nil {
+						t.Error(err)
+					}
+				}))
+				t.Cleanup(provider.Close)
+				agent := configured
+				agent.TokenURL = provider.URL
+				agent.RedirectURL = unusedCallbackURL(t) + "/callback"
+				// Exercise each provider's setup without contacting Anthropic's profile service.
+				agent.Setup = func(ctx context.Context, _ *http.Client, stub string, login oauth.Login) (string, error) {
+					client := &http.Client{Transport: mcpTransport(func(*http.Request) (*http.Response, error) {
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"organization":{"organization_type":"claude_pro","rate_limit_tier":"default"}}`))}, nil
+					})}
+					return configured.Setup(ctx, client, stub, login)
+				}
+				callbackFor := func(address string) string {
+					var err error
+					authorization, err = url.Parse(address)
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantRedirect := agent.RedirectURL
+					if authorization.Query().Get("redirect_uri") != wantRedirect {
+						t.Fatal("wrong redirect for login mode")
+					}
+					return wantRedirect + "?" + url.Values{"code": {"browser-code"}, "state": {authorization.Query().Get("state")}}.Encode()
+				}
+				visit := func(address string) {
+					if mode != "callback" {
+						return
+					}
+					callback := callbackFor(address)
+					status, page := visitCallback(t, http.MethodGet, callback, "")
+					if status != http.StatusOK || !strings.Contains(page, "Authorization received") || strings.Contains(page, "browser-code") {
+						t.Fatalf("callback status = %d; page = %s", status, page)
+					}
+				}
+				app := App{
+					DBPath: filepath.Join(t.TempDir(), "clavis.db"), Out: &out,
+					Providers: map[string]oauth.Provider{name: agent},
+					Ask: func(ctx context.Context, _ string, hidden bool) ([]byte, error) {
+						if hidden {
+							return []byte("test passphrase"), nil
+						}
+						visit(printedLoginURL())
+						if mode == "callback" {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+						callback := callbackFor(printedLoginURL())
+						if status, _ := visitCallback(t, http.MethodGet, agent.RedirectURL+"?code=probe&state=wrong", ""); status != http.StatusBadRequest {
+							t.Fatal("callback listener unavailable during paste input")
+						}
+						if mode == "code" {
+							return []byte("browser-code"), nil
+						}
+						if mode == "code-state" {
+							return []byte("browser-code#" + authorization.Query().Get("state")), nil
+						}
+						return []byte(callback), nil
+					},
+				}
+				if err := app.Init(t.Context(), "passphrase"); err != nil {
+					t.Fatal(err)
+				}
+				st, err := store.Open(app.DBPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := st.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+				app.Store = st
+				if err := app.Login(t.Context(), name); err != nil {
+					t.Fatal(err)
+				}
+				sec, err := st.GetSecretByName(t.Context(), name)
+				if err != nil || sec.Kind != store.KindOAuth || !strings.Contains(out.String(), sec.Stub) || strings.Contains(out.String(), "real-") {
+					t.Fatalf("login did not store credentials and print only stubs: %v", err)
+				}
+				_, dbek, err := app.unlock(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				value, err := sec.Decrypt(dbek)
+				if err != nil || !bytes.Contains(value, []byte("real-access")) {
+					t.Fatalf("stored login = %s, %v", value, err)
+				}
+				assertCallbackClosed(t, agent.RedirectURL)
+			})
+		}
+	}
+}
+
+func TestLoginCallbackRejectsUnrelatedRequests(t *testing.T) {
+	redirect := unusedCallbackURL(t) + "/callback"
+	app := App{Ask: func(ctx context.Context, _ string, _ bool) ([]byte, error) {
+		valid := redirect + "?code=browser-code&state=expected"
+		for _, request := range []struct {
+			method, address, host string
+			status                int
+		}{
+			{http.MethodGet, redirect + "?code=browser-code&state=wrong", "", http.StatusBadRequest},
+			{http.MethodGet, redirect + "?code=browser-code", "", http.StatusBadRequest},
+			{http.MethodGet, redirect + "?state=expected", "", http.StatusBadRequest},
+			{http.MethodGet, valid + "&state=expected", "", http.StatusBadRequest},
+			{http.MethodGet, valid + "&code=another", "", http.StatusBadRequest},
+			{http.MethodGet, valid + "&bad=%xx", "", http.StatusBadRequest},
+			{http.MethodGet, valid, "other.example", http.StatusNotFound},
+			{http.MethodGet, redirect + "/wrong?code=browser-code&state=expected", "", http.StatusNotFound},
+			{http.MethodPost, valid, "", http.StatusNotFound},
+		} {
+			if status, _ := visitCallback(t, request.method, request.address, request.host); status != request.status {
+				t.Fatalf("callback status = %d, want %d", status, request.status)
+			}
+		}
+		// Rejected requests must leave the listener available for the actual browser redirect.
+		if status, page := visitCallback(t, http.MethodGet, valid, ""); status != http.StatusOK || strings.Contains(page, "browser-code") {
+			t.Fatalf("valid callback status = %d; page = %s", status, page)
+		}
+		return waitForLoginCancellation(ctx, "", false)
+	}}
+	query, err := app.readLoginCallback(t.Context(), "https://auth.example/authorize?state=expected", redirect)
+	if err != nil || query.Get("code") != "browser-code" || query.Get("state") != "expected" {
+		t.Fatalf("callback = %v, %v", query, err)
+	}
+	assertCallbackClosed(t, redirect)
+}
+
+func TestLoginCallbackStopsBothInputs(t *testing.T) {
+	for _, input := range []string{"callback", "paste"} {
+		t.Run(input, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			redirect := unusedCallbackURL(t) + "/callback"
+			reading, stopped := make(chan struct{}), make(chan struct{})
+			paste := make(chan []byte, 1)
+			app := App{Out: io.Discard, Ask: func(ctx context.Context, _ string, _ bool) ([]byte, error) {
+				close(reading)
+				defer close(stopped)
+				select {
+				case answer := <-paste:
+					return answer, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}}
+			done := make(chan error, 1)
+			go func() {
+				query, err := app.readLoginCallback(ctx, "https://auth.example/authorize?state=expected", redirect)
+				if err == nil && query.Get("code") != "the-code" {
+					err = fmt.Errorf("received wrong code: %v", query)
+				}
+				done <- err
+			}()
+			select {
+			case <-reading:
+			case <-ctx.Done():
+				t.Fatal("paste input did not start")
+			}
+			if input == "callback" {
+				if status, _ := visitCallback(t, http.MethodGet, redirect+"?code=the-code&state=expected", ""); status != http.StatusOK {
+					t.Fatal("callback failed while paste input was waiting")
+				}
+			} else {
+				paste <- []byte("the-code#expected")
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-stopped:
+			default:
+				t.Fatal("login left the paste reader running")
+			}
+			assertCallbackClosed(t, redirect)
+		})
+	}
+}
+
+func TestLoginCallbackCancellationAndBusyPort(t *testing.T) {
+	for _, timeout := range []bool{false, true} {
+		t.Run(fmt.Sprint("timeout=", timeout), func(t *testing.T) {
+			redirect := unusedCallbackURL(t) + "/callback"
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			app := App{Ask: func(ctx context.Context, label string, hidden bool) ([]byte, error) {
+				if !timeout {
+					cancel()
+				}
+				return waitForLoginCancellation(ctx, label, hidden)
+			}}
+			_, err := app.readLoginCallback(ctx, "https://auth.example/authorize?state=expected", redirect)
+			want := context.Canceled
+			if timeout {
+				want = context.DeadlineExceeded
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("callback error = %v, want %v", err, want)
+			}
+			assertCallbackClosed(t, redirect)
+		})
+	}
+	var listenConfig net.ListenConfig
+	listener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := listener.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	app := App{Ask: func(context.Context, string, bool) ([]byte, error) { return []byte("pasted-code#expected"), nil }}
+	query, err := app.readLoginCallback(t.Context(), "https://auth.example/authorize?state=expected", "http://"+listener.Addr().String()+"/callback")
+	if err != nil || query.Get("code") != "pasted-code" {
+		t.Fatalf("busy port fallback = %v, %v", query, err)
 	}
 }
 
@@ -337,7 +662,7 @@ func TestLogsPrintsNewestFirstAndAuditPrintsOnlyFailedEntries(t *testing.T) {
 	var out bytes.Buffer
 	app := App{
 		DBPath: filepath.Join(t.TempDir(), "clavis.db"),
-		Ask:    func(string, bool) ([]byte, error) { return []byte("correct horse"), nil },
+		Ask:    func(context.Context, string, bool) ([]byte, error) { return []byte("correct horse"), nil },
 		Out:    &out,
 	}
 	if err := app.Init(ctx, "passphrase"); err != nil {
@@ -420,7 +745,10 @@ func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 	}
 	// Unlocking asks the PIN and nothing else.
 	var asked []string
-	app.Ask = func(label string, _ bool) ([]byte, error) { asked = append(asked, label); return []byte("1234"), nil }
+	app.Ask = func(_ context.Context, label string, _ bool) ([]byte, error) {
+		asked = append(asked, label)
+		return []byte("1234"), nil
+	}
 	st, err := store.Open(app.DBPath)
 	if err != nil {
 		t.Fatal(err)
@@ -458,7 +786,7 @@ type answers struct {
 	labels []string
 }
 
-func (q *answers) ask(label string, _ bool) ([]byte, error) {
+func (q *answers) ask(_ context.Context, label string, _ bool) ([]byte, error) {
 	q.labels = append(q.labels, label)
 	if len(q.queue) == 0 {
 		return nil, errors.New("asked more than scripted")
@@ -535,7 +863,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	var out bytes.Buffer
 	app := App{
 		DBPath: filepath.Join(t.TempDir(), "clavis.db"),
-		Ask:    func(string, bool) ([]byte, error) { return []byte(passphrase), nil },
+		Ask:    func(context.Context, string, bool) ([]byte, error) { return []byte(passphrase), nil },
 		Out:    &out,
 	}
 	if err := app.Init(ctx, "passphrase"); err != nil {
@@ -560,7 +888,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.Interactive = false
-	pinOnly := func(label string, _ bool) ([]byte, error) {
+	pinOnly := func(_ context.Context, label string, _ bool) ([]byte, error) {
 		if !strings.HasPrefix(label, "PIN for") {
 			t.Fatalf("asked %q with a key plugged in", label)
 		}
@@ -615,7 +943,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 		t.Fatalf("no recovery passphrase printed:\n%s", out.String())
 	}
 	t.Setenv("PATH", t.TempDir()) // no fido2 tools: the key slot fails and the passphrase is asked
-	app.Ask = func(string, bool) ([]byte, error) { return []byte(recovery[1]), nil }
+	app.Ask = func(context.Context, string, bool) ([]byte, error) { return []byte(recovery[1]), nil }
 	if _, dbek, err := app.unlock(ctx); err != nil || len(dbek) != crypto.KeySize {
 		t.Fatalf("unlock with the recovery passphrase: %v", err)
 	}
@@ -628,3 +956,95 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 type mcpTransport func(*http.Request) (*http.Response, error)
 
 func (f mcpTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func waitForLoginCancellation(ctx context.Context, _ string, _ bool) ([]byte, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// captureLoginURL reads the latest authorization URL printed to the terminal.
+// These tests do not run in parallel.
+func captureLoginURL(t *testing.T) func() string {
+	t.Helper()
+	output, err := os.CreateTemp(t.TempDir(), "login-output")
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := os.Stderr
+	os.Stderr = output
+	t.Cleanup(func() {
+		os.Stderr = previous
+		if err := output.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return func() string {
+		t.Helper()
+		data, err := os.ReadFile(output.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		links := regexp.MustCompile(`https://\S+`).FindAllString(string(data), -1)
+		if len(links) == 0 {
+			t.Fatal("login did not print an authorization URL")
+		}
+		return links[len(links)-1]
+	}
+}
+
+func unusedCallbackURL(t *testing.T) string {
+	t.Helper()
+	var listenConfig net.ListenConfig
+	listener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("http://localhost:%d", port)
+}
+
+func assertCallbackClosed(t *testing.T, address string) {
+	t.Helper()
+	callback, err := url.Parse(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer := net.Dialer{Timeout: time.Second}
+	conn, err := dialer.DialContext(t.Context(), "tcp", callback.Host)
+	if err == nil {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+		t.Fatal("the callback listener is still open")
+	}
+}
+
+func visitCallback(t *testing.T, method, address, host string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host != "" {
+		req.Host = host
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, readErr := io.ReadAll(resp.Body)
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("Referrer-Policy") != "no-referrer" {
+		t.Fatal("callback responses must not be cached or leak their URL as a referrer")
+	}
+	return resp.StatusCode, string(page)
+}
