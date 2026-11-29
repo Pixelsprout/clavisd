@@ -66,16 +66,13 @@ func Enroll(ctx context.Context, device string) ([]byte, error) {
 	return id, nil
 }
 
-// HMACSecret runs authenticatorGetAssertion with the hmac-secret extension and returns the extension
-// output for salt. The device keeps two per-credential keys and picks one by whether the user was
-// verified, so pin must be the same on every call for a credential, or one salt gives two secrets.
-func HMACSecret(ctx context.Context, credentialID, salt []byte, pin bool) ([]byte, error) {
+// HMACSecret runs authenticatorGetAssertion with the hmac-secret extension on device, found by
+// DeviceWithCredential, and returns the extension output for salt. The device keeps two per-credential keys
+// and picks one by whether the user was verified, so pin must be the same on every call for a credential, or
+// one salt gives two secrets.
+func HMACSecret(ctx context.Context, device string, credentialID, salt []byte, pin bool) ([]byte, error) {
 	if len(salt) != SaltSize {
 		return nil, fmt.Errorf("salt is %d bytes, want %d", len(salt), SaltSize)
-	}
-	device, err := deviceWithCredential(ctx, credentialID)
-	if err != nil {
-		return nil, err
 	}
 	// Lines: client data hash, relying party id, credential id, hmac salt.
 	hash, err := crypto.RandomBytes(32)
@@ -102,10 +99,10 @@ func HMACSecret(ctx context.Context, credentialID, salt []byte, pin bool) ([]byt
 	return secret, nil
 }
 
-// deviceWithCredential finds the plugged-in key holding the credential the way a browser does: an
+// DeviceWithCredential finds the plugged-in key holding the credential the way a browser does: an
 // assertion with user presence off, which a key without the credential answers with NO_CREDENTIALS at
 // once, no touch and no PIN. Any other answer, including a demand for verification, identifies the holder.
-func deviceWithCredential(ctx context.Context, credentialID []byte) (string, error) {
+func DeviceWithCredential(ctx context.Context, credentialID []byte) (string, error) {
 	devices, err := ListDevices(ctx)
 	if err != nil {
 		return "", err
@@ -131,7 +128,7 @@ func ListDevices(ctx context.Context) ([]Device, error) {
 		return nil, err
 	}
 	if len(lines) == 0 {
-		return nil, errors.New("no FIDO2 key found: plug one in")
+		return nil, errors.New("no security key plugged in")
 	}
 	devices := make([]Device, 0, len(lines))
 	for _, line := range lines {

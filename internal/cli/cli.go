@@ -356,7 +356,12 @@ func (a App) CA(ctx context.Context) error {
 // Serve unlocks the database and runs the proxy until it fails.
 func (a App) Serve(ctx context.Context, listen string) error {
 	// Locked before the passphrase is typed, so neither it nor the DBEK can be swapped out.
-	slog.Info(harden.LockMemory())
+	if err := harden.LockMemory(); err != nil {
+		// Debug: where swap is encrypted or in RAM, as on macOS and Fedora, nothing is lost.
+		slog.Debug("Memory not locked", "reason", err)
+	} else {
+		slog.Info("Memory locked")
+	}
 	meta, dbek, err := a.unlock(ctx)
 	if err != nil {
 		return fmt.Errorf("unlock database: %w", err)
@@ -585,12 +590,18 @@ func (a App) wrappingKey(ctx context.Context, slot store.Slot) ([]byte, error) {
 		}
 		return crypto.KeyFromPassphrase(passphrase, slot.Salt), nil
 	case store.BackendFIDO2:
+		// Said before the guidance, so an absent key reads as what it is and the next slot gets its turn.
+		device, err := fido2.DeviceWithCredential(ctx, slot.Credential)
+		if err != nil {
+			say("%s: %v", slot.Label, err)
+			return nil, err
+		}
 		if slot.PIN {
 			say("%s: enter your PIN, then touch your security key", slot.Label)
 		} else {
 			say("%s: touch your security key", slot.Label)
 		}
-		secret, err := fido2.HMACSecret(ctx, slot.Credential, slot.Salt, slot.PIN)
+		secret, err := fido2.HMACSecret(ctx, device, slot.Credential, slot.Salt, slot.PIN)
 		if err != nil {
 			return nil, fmt.Errorf("ask key: %w", err)
 		}

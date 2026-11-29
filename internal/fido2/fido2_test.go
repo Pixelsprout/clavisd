@@ -56,12 +56,16 @@ func TestEnrollReturnsTheCredentialID(t *testing.T) {
 
 func TestSecretAsksOnlyTheKeyThatHoldsTheCredential(t *testing.T) {
 	fakeTools(t, "/dev/other", "/dev/hidraw9")
-	secret, err := HMACSecret(t.Context(), []byte("cred-id-1"), bytes.Repeat([]byte{1}, SaltSize), true)
+	device, err := DeviceWithCredential(t.Context(), []byte("cred-id-1"))
+	if err != nil || device != "/dev/hidraw9" {
+		t.Fatalf("DeviceWithCredential with a stranger's key first = %q, %v", device, err)
+	}
+	secret, err := HMACSecret(t.Context(), device, []byte("cred-id-1"), bytes.Repeat([]byte{1}, SaltSize), true)
 	if err != nil || len(secret) != SaltSize {
-		t.Fatalf("Secret with a stranger's key first: %d bytes, %v", len(secret), err)
+		t.Fatalf("Secret = %d bytes, %v", len(secret), err)
 	}
 	fakeTools(t, "/dev/other")
-	_, err = HMACSecret(t.Context(), []byte("cred-id-1"), bytes.Repeat([]byte{1}, SaltSize), true)
+	_, err = DeviceWithCredential(t.Context(), []byte("cred-id-1"))
 	if err == nil || !strings.Contains(err.Error(), "holds the credential") {
 		t.Fatalf("a stranger's key alone: %v", err)
 	}
@@ -71,26 +75,26 @@ func TestSecretDependsOnTheSalt(t *testing.T) {
 	fakeTools(t, "/dev/hidraw9")
 	cred := []byte("cred-id-1")
 	salt := bytes.Repeat([]byte{1}, SaltSize)
-	first, err := HMACSecret(t.Context(), cred, salt, true)
+	first, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, salt, true)
 	if err != nil || len(first) != SaltSize {
 		t.Fatalf("Secret = %d bytes, %v", len(first), err)
 	}
-	again, err := HMACSecret(t.Context(), cred, salt, true)
+	again, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, salt, true)
 	if err != nil || !bytes.Equal(first, again) {
 		t.Fatalf("the same salt gave a different secret: %v", err)
 	}
-	other, err := HMACSecret(t.Context(), cred, bytes.Repeat([]byte{2}, SaltSize), true)
+	other, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, bytes.Repeat([]byte{2}, SaltSize), true)
 	if err != nil || bytes.Equal(first, other) {
 		t.Fatalf("another salt gave the same secret: %v", err)
 	}
-	if _, err := HMACSecret(t.Context(), cred, []byte("short"), true); err == nil {
+	if _, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, []byte("short"), true); err == nil {
 		t.Fatal("a short salt was accepted")
 	}
 }
 
 func TestNoKeyAndNoToolsFail(t *testing.T) {
 	fakeTools(t)
-	if _, err := ListDevices(t.Context()); err == nil || !strings.Contains(err.Error(), "no FIDO2 key") {
+	if _, err := ListDevices(t.Context()); err == nil || !strings.Contains(err.Error(), "no security key") {
 		t.Fatalf("Devices without a key: %v", err)
 	}
 	t.Setenv("PATH", t.TempDir())

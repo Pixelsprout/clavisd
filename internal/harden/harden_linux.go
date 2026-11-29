@@ -17,28 +17,25 @@ func denyDebugger() error {
 }
 
 // LockMemory keeps every page of the process out of swap, so the DBEK and decrypted secrets never reach
-// disk. It returns one line for the log.
+// disk. It returns why when it cannot.
 //
 // It locks only when the memlock limit is unlimited. With a finite limit an early mlockall can succeed and
 // a later allocation then fail, which kills the process; refusing is safer than crashing under load.
-func LockMemory() string {
+func LockMemory() error {
 	var lim unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_MEMLOCK, &lim); err != nil {
-		return "memory not locked: " + err.Error()
+		return err
 	}
 	// The soft limit may be raised to the hard one without privileges.
 	if lim.Cur != lim.Max {
 		lim.Cur = lim.Max
 		if err := unix.Setrlimit(unix.RLIMIT_MEMLOCK, &lim); err != nil {
-			return "memory not locked: " + err.Error()
+			return err
 		}
 	}
 	if lim.Max != unix.RLIM_INFINITY {
-		return fmt.Sprintf("memory not locked: memlock limit is %d KiB, needs unlimited", lim.Max/1024)
+		return fmt.Errorf("memlock limit is %d KiB, needs unlimited", lim.Max/1024)
 	}
 	// MCL_ONFAULT locks pages as they are touched, so the locked set is what we use, not everything mapped.
-	if err := unix.Mlockall(unix.MCL_CURRENT | unix.MCL_FUTURE | unix.MCL_ONFAULT); err != nil {
-		return "memory not locked: " + err.Error()
-	}
-	return "memory locked"
+	return unix.Mlockall(unix.MCL_CURRENT | unix.MCL_FUTURE | unix.MCL_ONFAULT)
 }

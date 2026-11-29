@@ -16,11 +16,8 @@ func denyDebugger() error {
 	return nil
 }
 
-// LockMemory tries mlockall and returns one line for the log. macOS does not implement it, so the call
-// fails; swap is encrypted by default on macOS, which is what stands in for it.
-func LockMemory() string {
-	if err := unix.Mlockall(unix.MCL_CURRENT | unix.MCL_FUTURE); err != nil {
-		return "memory not locked: " + err.Error() + " (macOS encrypts swap by default)"
-	}
-	return "memory locked"
+// LockMemory tries mlockall. macOS does not implement it, so the call fails; swap is encrypted by default
+// on macOS, which is what stands in for it.
+func LockMemory() error {
+	return unix.Mlockall(unix.MCL_CURRENT | unix.MCL_FUTURE)
 }

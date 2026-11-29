@@ -1,7 +1,6 @@
 package harden
 
 import (
-	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -25,12 +24,12 @@ func TestProcessClosesTheEasyReads(t *testing.T) {
 
 func TestLockMemoryReportsItsOutcome(t *testing.T) {
 	// Whether locking happens depends on the memlock limit of the machine, but the answer never lies.
-	status := LockMemory()
+	err := LockMemory()
 	var lim unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_MEMLOCK, &lim); err != nil {
 		t.Fatal(err)
 	}
-	if locked := status == "memory locked"; locked != (lim.Max == unix.RLIM_INFINITY) || !strings.HasPrefix(status, "memory") {
-		t.Errorf("status %q with memlock limit %d", status, lim.Max)
+	if locked := err == nil; locked != (lim.Max == unix.RLIM_INFINITY) {
+		t.Errorf("LockMemory() = %v with memlock limit %d", err, lim.Max)
 	}
 }
