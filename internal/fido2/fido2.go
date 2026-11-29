@@ -6,6 +6,7 @@
 package fido2
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -67,8 +68,11 @@ func Enroll(ctx context.Context, device string, pin []byte) ([]byte, error) {
 		return nil, fmt.Errorf("fido2-cred printed %d lines, want at least 5", len(lines))
 	}
 	id, err := base64.StdEncoding.DecodeString(lines[4])
-	if err != nil || len(id) == 0 {
+	if err != nil {
 		return nil, fmt.Errorf("fido2-cred credential id: %w", err)
+	}
+	if len(id) == 0 {
+		return nil, errors.New("fido2-cred returned an empty credential id")
 	}
 	return id, nil
 }
@@ -135,11 +139,11 @@ func ListDevices(ctx context.Context) ([]Device, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(lines) == 0 {
-		return nil, errors.New("no security key plugged in")
-	}
 	devices := make([]Device, 0, len(lines))
 	for _, line := range lines {
+		if line == "" {
+			continue
+		}
 		// "<path>: vendor=0x1050, product=0x0407 (Yubico YubiKey OTP+FIDO+CCID)"
 		path, rest, _ := strings.Cut(line, ": ")
 		d := Device{Path: path, Name: rest, Description: rest}
@@ -150,6 +154,9 @@ func ListDevices(ctx context.Context) ([]Device, error) {
 			return nil, err
 		}
 		devices = append(devices, d)
+	}
+	if len(devices) == 0 {
+		return nil, errors.New("no security key plugged in")
 	}
 	return devices, nil
 }
@@ -175,7 +182,7 @@ func hasPIN(ctx context.Context, device string) (bool, error) {
 	return false, nil
 }
 
-// run executes a tool and returns the non-empty lines of its stdout. The input goes to the tool on
+// run executes a tool and preserves its output fields, including empty lines. The input goes to the tool on
 // inputFD and the PIN on stdin. The tool gets a session of its own, so it has no terminal to ask on and
 // reads the PIN from stdin, as a daemon needs. Stderr is kept for the error and, unless quiet, echoed:
 // that is where a wrong PIN or a missing touch is reported.
@@ -206,13 +213,12 @@ func run(ctx context.Context, tool string, args []string, input string, pin []by
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w: %s", tool, err, strings.TrimSpace(stderr.String()))
 	}
+	scanner := bufio.NewScanner(bytes.NewReader(out))
 	var lines []string
-	for line := range bytes.SplitSeq(out, []byte("\n")) {
-		if line = bytes.TrimSpace(line); len(line) > 0 {
-			lines = append(lines, string(line))
-		}
+	for scanner.Scan() {
+		lines = append(lines, scanner.Text())
 	}
-	return lines, nil
+	return lines, scanner.Err()
 }
 
 // pipeHolding returns the read end of a pipe with text already in it. Text is a few hundred bytes, well

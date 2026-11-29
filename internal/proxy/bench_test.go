@@ -171,7 +171,7 @@ func BenchmarkHandle(b *testing.B) {
 				}
 				p := &Proxy{
 					Store: st, DBEK: key, AuditKey: key,
-					Ask: func(context.Context, prompt.Request) (prompt.Decision, error) { return prompt.AllowSession, nil },
+					Approve: func(context.Context, prompt.Request) (prompt.Decision, error) { return prompt.AllowSession, nil },
 				}
 				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://api.example.com/v1/responses", http.NoBody)
 				req.Header.Set("User-Agent", "opencode/1.0")

@@ -100,7 +100,7 @@ func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 
 	f.proxy = &Proxy{
 		Store: st, DBEK: key, AuditKey: key, CA: ca,
-		Ask: func(context.Context, prompt.Request) (prompt.Decision, error) {
+		Approve: func(context.Context, prompt.Request) (prompt.Decision, error) {
 			f.asked++
 			return answer, nil
 		},
@@ -222,7 +222,7 @@ func TestOpenDialogDoesNotBlockGrantedSecret(t *testing.T) {
 	// The dialog for the second secret stays open until the test answers it.
 	opened := make(chan struct{})
 	answer := make(chan struct{})
-	f.proxy.Ask = func(context.Context, prompt.Request) (prompt.Decision, error) {
+	f.proxy.Approve = func(context.Context, prompt.Request) (prompt.Decision, error) {
 		close(opened)
 		<-answer
 		return prompt.Deny, nil
@@ -255,7 +255,7 @@ func TestFilledSecretIsNeverShownOrStored(t *testing.T) {
 		t.Fatal(err)
 	}
 	var shown []prompt.Request
-	f.proxy.Ask = func(_ context.Context, r prompt.Request) (prompt.Decision, error) {
+	f.proxy.Approve = func(_ context.Context, r prompt.Request) (prompt.Decision, error) {
 		shown = append(shown, r)
 		return prompt.AllowOnce, nil
 	}
@@ -295,7 +295,7 @@ func TestUpstreamCertificateIsVerified(t *testing.T) {
 func TestAClientThatGivesUpCancelsItsDialog(t *testing.T) {
 	f := newFixture(t, prompt.AllowOnce)
 	dialogEnded := make(chan error, 1)
-	f.proxy.Ask = func(ctx context.Context, _ prompt.Request) (prompt.Decision, error) {
+	f.proxy.Approve = func(ctx context.Context, _ prompt.Request) (prompt.Decision, error) {
 		<-ctx.Done() // the client hangs up first
 		dialogEnded <- ctx.Err()
 		return prompt.Deny, ctx.Err()

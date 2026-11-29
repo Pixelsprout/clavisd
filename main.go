@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -36,14 +37,6 @@ A flag in brackets is asked for when it is missing and a terminal is attached.`
 // module version it was asked for.
 var version = "dev"
 
-// groups are the commands that take a verb, with their verbs for the error message.
-var groups = map[string]string{
-	"secret": "import, list, delete",
-	"slot":   "enroll, list, revoke",
-	"audit":  "list, verify",
-	"ca":     "show",
-}
-
 // main prints the error of run and sets the exit code.
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -57,65 +50,89 @@ func run(args []string) (err error) {
 	if len(args) == 0 {
 		return fmt.Errorf("no command\n%s", usage)
 	}
-	// Before anything else: most commands hold the DBEK at some point.
-	if err := harden.Process(); err != nil {
-		return fmt.Errorf("harden process: %w", err)
+	if args[0] == "--help" || args[0] == "-h" {
+		_, err := fmt.Fprintln(os.Stdout, usage)
+		return err
 	}
-	// A command is one word, or a group and a verb.
 	command, rest := args[0], args[1:]
-	if verbs, isGroup := groups[command]; isGroup {
-		if len(rest) == 0 || strings.HasPrefix(rest[0], "-") {
-			return fmt.Errorf("%s: which? %s", command, verbs)
-		}
-		command, rest = command+" "+rest[0], rest[1:]
-	}
-	flags := flag.NewFlagSet(command, flag.ExitOnError)
-	backend := flags.String("backend", "", "what wraps the master key: passphrase or fido2")
-	name := flags.String("name", "", "secret or provider name")
-	mcpURL := flags.String("url", "", "login: remote MCP URL; omit for an agent provider")
-	scope := flags.String("scope", "", "login: MCP OAuth scopes, separated by spaces; default from server metadata")
-	hosts := flags.String("hosts", "", "comma-separated exact hosts the secret may be sent to")
-	listen := flags.String("listen", "127.0.0.1:8177", "proxy listen address")
-	limit := flags.Int("limit", 50, "number of audit log entries to print")
-	generate := flags.Bool("generate", false, "slot enroll: make the passphrase and print it once")
-	id := flags.Int64("id", 0, "slot revoke: the slot id, as slot list shows it")
-	if err := flags.Parse(rest); err != nil {
-		return fmt.Errorf("parse flags: %w", err)
+	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		command += " " + rest[0]
+		rest = rest[1:]
 	}
 	app, err := cli.Default()
 	if err != nil {
 		return fmt.Errorf("set up: %w", err)
 	}
-	app.Version = version
-	if info, ok := debug.ReadBuildInfo(); version == "dev" && ok && info.Main.Version != "(devel)" {
-		app.Version = info.Main.Version
-	}
 	ctx := context.Background()
-	commands := map[string]func() error{
-		"init": func() error { return app.Init(ctx, *backend) },
-		"login": func() error {
-			if *mcpURL != "" {
-				return app.LoginMCP(ctx, *name, *mcpURL, *scope)
+	flags := flag.NewFlagSet("clavisd "+command, flag.ContinueOnError)
+	flags.SetOutput(io.Discard) // main reports errors once; help is printed below
+	var action func() error
+	switch command {
+	case "init":
+		backend := flags.String("backend", "", "what wraps the DBEK: passphrase or fido2")
+		action = func() error { return app.Init(ctx, *backend) }
+	case "login":
+		name := flags.String("name", "", "agent provider or MCP connection name")
+		address := flags.String("url", "", "remote MCP URL; omit for an agent provider")
+		scope := flags.String("scope", "", "MCP OAuth scopes, separated by spaces; default from server metadata")
+		action = func() error {
+			if *address != "" {
+				return app.LoginMCP(ctx, *name, *address, *scope)
 			}
 			if *scope != "" {
 				return errors.New("--scope requires --url")
 			}
 			return app.Login(ctx, *name)
-		},
-		"serve":         func() error { return app.Serve(ctx, *listen) },
-		"secret import": func() error { return app.Import(ctx, *name, *hosts) },
-		"secret list":   func() error { return app.List(ctx) },
-		"secret delete": func() error { return app.Delete(ctx, *name) },
-		"slot enroll":   func() error { return app.Enroll(ctx, *backend, *generate) },
-		"slot list":     func() error { return app.Slots(ctx) },
-		"slot revoke":   func() error { return app.Revoke(ctx, *id) },
-		"audit list":    func() error { return app.Logs(ctx, *limit) },
-		"audit verify":  func() error { return app.Audit(ctx) },
-		"ca show":       func() error { return app.CA(ctx) },
-	}
-	action, ok := commands[command]
-	if !ok {
+		}
+	case "serve":
+		listen := flags.String("listen", "127.0.0.1:8177", "proxy listen address")
+		action = func() error { return app.Serve(ctx, *listen) }
+	case "secret import":
+		name := flags.String("name", "", "secret name")
+		hosts := flags.String("hosts", "", "comma-separated exact hosts the secret may be sent to")
+		action = func() error { return app.Import(ctx, *name, *hosts) }
+	case "secret list":
+		action = func() error { return app.ListSecrets(ctx) }
+	case "secret delete":
+		name := flags.String("name", "", "secret name")
+		action = func() error { return app.Delete(ctx, *name) }
+	case "slot enroll":
+		backend := flags.String("backend", "", "what wraps the DBEK: passphrase or fido2")
+		generate := flags.Bool("generate", false, "make the recovery passphrase and print it once")
+		action = func() error { return app.Enroll(ctx, *backend, *generate) }
+	case "slot list":
+		action = func() error { return app.Slots(ctx) }
+	case "slot revoke":
+		id := flags.Int64("id", 0, "slot id, as slot list shows it")
+		action = func() error { return app.Revoke(ctx, *id) }
+	case "audit list":
+		limit := flags.Int("limit", 50, "number of audit log entries to print")
+		action = func() error { return app.ListAudit(ctx, *limit) }
+	case "audit verify":
+		action = func() error { return app.VerifyAudit(ctx) }
+	case "ca show":
+		action = func() error { return app.CA(ctx) }
+	default:
 		return fmt.Errorf("unknown command %q\n%s", command, usage)
+	}
+	if err := flags.Parse(rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			flags.SetOutput(os.Stdout)
+			flags.Usage()
+			return nil
+		}
+		return fmt.Errorf("%s: %w", command, err)
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("%s: unexpected arguments: %s", command, strings.Join(flags.Args(), " "))
+	}
+	// Before opening the database or reading any key material.
+	if err := harden.Process(); err != nil {
+		return fmt.Errorf("harden process: %w", err)
+	}
+	app.Version = version
+	if info, ok := debug.ReadBuildInfo(); version == "dev" && ok && info.Main.Version != "(devel)" {
+		app.Version = info.Main.Version
 	}
 	// init creates the database. Every other command needs it open.
 	if command != "init" {
@@ -124,8 +141,7 @@ func run(args []string) (err error) {
 		}
 		defer func() { err = errors.Join(err, app.Store.Close()) }()
 	}
-	err = action()
-	if err != nil {
+	if err := action(); err != nil {
 		return fmt.Errorf("%s: %w", command, err)
 	}
 	return nil

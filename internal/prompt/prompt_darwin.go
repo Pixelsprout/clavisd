@@ -28,8 +28,8 @@ end run`
 // variable.
 var osascriptEnv = []string{"HOME", "PATH", "USER", "LANG", "TMPDIR"}
 
-// Ask shows a macOS dialog. The client's ctx closes it if the client gives up first.
-func Ask(ctx context.Context, r Request) (Decision, error) {
+// Approve shows a macOS dialog. The client's ctx closes it if the client gives up first.
+func Approve(ctx context.Context, r Request) (Decision, error) {
 	cmd := exec.CommandContext(ctx, "osascript", "-e", script, r.message())
 	cmd.Env = environment(osascriptEnv)
 	out, err := cmd.Output()

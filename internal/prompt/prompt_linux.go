@@ -46,8 +46,8 @@ func Notice(text string) func() {
 	return func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }
 }
 
-// Ask shows a GNOME dialog. The client's ctx closes it if the client gives up first.
-func Ask(ctx context.Context, r Request) (Decision, error) {
+// Approve shows a GNOME dialog. The client's ctx closes it if the client gives up first.
+func Approve(ctx context.Context, r Request) (Decision, error) {
 	cmd := exec.CommandContext(ctx, "zenity", "--question",
 		"--title=Clavis",
 		"--text="+r.message(),

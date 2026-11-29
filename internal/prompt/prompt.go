@@ -1,4 +1,4 @@
-// Package prompt asks the user to approve one use of a secret. Each operating system has its own Ask.
+// Package prompt asks the user to approve one use of a secret. Each operating system has its own Approve.
 package prompt
 
 import (

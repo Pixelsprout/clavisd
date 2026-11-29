@@ -50,7 +50,7 @@ type App struct {
 	Store       *store.Store                                                           // open database; every command except Init needs it
 	Providers   map[string]oauth.Provider                                              // OAuth providers of the login command, by name
 	MCPClient   *http.Client                                                           // optional HTTP client for MCP login
-	Ask         func(ctx context.Context, label string, isHidden bool) ([]byte, error) // asks on the terminal; a hidden answer is not shown
+	ReadLine    func(ctx context.Context, label string, isHidden bool) ([]byte, error) // asks on the terminal; a hidden answer is not shown
 	ReadSecret  func() ([]byte, error)                                                 // reads the secret to import
 	Out         io.Writer                                                              // where command output goes
 	Interactive bool                                                                   // a terminal is attached: missing flags are asked for
@@ -68,7 +68,7 @@ func Default() (App, error) {
 		path = filepath.Join(dir, "clavisd", "clavis.db")
 	}
 	return App{
-		DBPath: path, Providers: oauth.Providers, Ask: readTTY, ReadSecret: readSecret, Out: os.Stdout,
+		DBPath: path, Providers: oauth.Providers, ReadLine: readTTY, ReadSecret: readSecret, Out: os.Stdout,
 		Interactive: term.IsTerminal(int(os.Stdin.Fd())),
 	}, nil
 }
@@ -221,8 +221,8 @@ func (a App) Import(ctx context.Context, name, hosts string) error {
 	return nil
 }
 
-// List prints secret metadata. The stub is listed because it is not a secret.
-func (a App) List(ctx context.Context) error {
+// ListSecrets prints secret metadata. The stub is listed because it is not a secret.
+func (a App) ListSecrets(ctx context.Context) error {
 	secrets, err := a.Store.ListSecrets(ctx)
 	if err != nil {
 		return fmt.Errorf("list secrets: %w", err)
@@ -313,12 +313,12 @@ func (a App) LoginMCP(ctx context.Context, name, address, scope string) error {
 	if !regexp.MustCompile(`^[a-z0-9-]+$`).MatchString(name) {
 		return errors.New("MCP name must contain only lowercase letters, digits, or hyphens")
 	}
-	if _, reserved := oauth.Providers[name]; reserved {
+	if _, reserved := a.Providers[name]; reserved {
 		return fmt.Errorf("name %q is reserved for agent login", name)
 	}
 	sec, err := a.Store.GetSecretByName(ctx, name)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return err
+		return fmt.Errorf("look up MCP name %q: %w", name, err)
 	}
 	if err == nil && sec.Kind != store.KindOAuth {
 		return fmt.Errorf("name %q belongs to a static secret; choose another name for MCP login", name)
@@ -415,11 +415,11 @@ func (a App) Serve(ctx context.Context, listen string) error {
 	}
 	// The database stays locked until the first connection, so nothing is asked at startup. The unlock is
 	// asked in dialogs: by then nobody is watching the terminal serve was started from, if it had one.
-	a.Ask = func(_ context.Context, label string, _ bool) ([]byte, error) {
-		return prompt.Password(strings.TrimSuffix(label, ": "))
+	a.ReadLine = func(_ context.Context, label string, _ bool) ([]byte, error) {
+		return prompt.Password(label)
 	}
 	a.Notify = prompt.Notice
-	p := &proxy.Proxy{Store: a.Store, Unlock: a.keys, Ask: prompt.Ask, Providers: a.Providers}
+	p := &proxy.Proxy{Store: a.Store, Unlock: a.keys, Approve: prompt.Approve, Providers: a.Providers}
 	slog.Info("Clavis "+a.Version+" listening", "addr", listen)
 	server := &http.Server{Addr: listen, Handler: p.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	if err := server.ListenAndServe(); err != nil {
@@ -428,8 +428,8 @@ func (a App) Serve(ctx context.Context, listen string) error {
 	return nil
 }
 
-// Logs prints the newest audit entries as stored, newest first. It does not check the chain.
-func (a App) Logs(ctx context.Context, limit int) error {
+// ListAudit prints the newest audit entries as stored, newest first. It does not check the chain.
+func (a App) ListAudit(ctx context.Context, limit int) error {
 	entries, err := a.Store.ListAudit(ctx, limit)
 	if err != nil {
 		return fmt.Errorf("load audit log: %w", err)
@@ -440,8 +440,8 @@ func (a App) Logs(ctx context.Context, limit int) error {
 	return nil
 }
 
-// Audit checks the audit chain. It prints the entries that fail, and fails if there are any.
-func (a App) Audit(ctx context.Context) error {
+// VerifyAudit checks the audit chain. It prints the entries that fail, and fails if there are any.
+func (a App) VerifyAudit(ctx context.Context) error {
 	_, dbek, err := a.unlock(ctx)
 	if err != nil {
 		return fmt.Errorf("unlock database: %w", err)
@@ -477,7 +477,7 @@ func (a App) fill(ctx context.Context, value, flag, label string) (string, error
 	if !a.Interactive {
 		return "", fmt.Errorf("missing --%s", flag)
 	}
-	answer, err := a.Ask(ctx, label+": ", false)
+	answer, err := a.ReadLine(ctx, label, false)
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", flag, err)
 	}
@@ -501,8 +501,8 @@ func (a App) choose(ctx context.Context, label string, options []string) (int, e
 	for i, option := range options {
 		fmt.Fprintf(&menu, "  %d) %s\n", i+1, option)
 	}
-	menu.WriteString("Choice [1]: ")
-	answer, err := a.Ask(ctx, menu.String(), false)
+	menu.WriteString("Choice [1]")
+	answer, err := a.ReadLine(ctx, menu.String(), false)
 	if err != nil {
 		return 0, fmt.Errorf("read choice: %w", err)
 	}
@@ -521,7 +521,7 @@ func (a App) choose(ctx context.Context, label string, options []string) (int, e
 // generate makes the passphrase instead of asking for it, and prints it once.
 func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []byte, existing []store.Slot) (store.Slot, error) {
 	if backend == "" {
-		choice, err := a.choose(ctx, "What wraps the master key?", []string{"a passphrase", "a FIDO2 security key"})
+		choice, err := a.choose(ctx, "What wraps the DBEK?", []string{"a passphrase", "a FIDO2 security key"})
 		if err != nil {
 			return store.Slot{}, err
 		}
@@ -567,7 +567,7 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		slot.Label = device.Name
 		if a.Interactive {
 			// Two keys of one model look the same; a name tells them apart in slots.
-			answer, err := a.Ask(ctx, "(Optional) Name for this key: ", false)
+			answer, err := a.ReadLine(ctx, "(Optional) Name for this key", false)
 			if err != nil {
 				return store.Slot{}, fmt.Errorf("read name: %w", err)
 			}
@@ -584,7 +584,7 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 			}
 			slot.PIN = choice == 0
 			// A key with a PIN may want it to make the credential, whatever the policy.
-			if pin, err = a.Ask(ctx, "PIN for "+slot.Label+": ", true); err != nil {
+			if pin, err = a.ReadLine(ctx, "PIN for "+slot.Label, true); err != nil {
 				return store.Slot{}, fmt.Errorf("read PIN: %w", err)
 			}
 			defer clear(pin)
@@ -615,11 +615,11 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 
 // newPassphrase asks for a passphrase twice.
 func (a App) newPassphrase(ctx context.Context) ([]byte, error) {
-	passphrase, err := a.Ask(ctx, "New passphrase: ", true)
+	passphrase, err := a.ReadLine(ctx, "New passphrase", true)
 	if err != nil {
 		return nil, fmt.Errorf("read passphrase: %w", err)
 	}
-	repeat, err := a.Ask(ctx, "Repeat passphrase: ", true)
+	repeat, err := a.ReadLine(ctx, "Repeat passphrase", true)
 	if err != nil {
 		return nil, fmt.Errorf("read passphrase: %w", err)
 	}
@@ -633,22 +633,20 @@ func (a App) newPassphrase(ctx context.Context) ([]byte, error) {
 func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte) ([]byte, error) {
 	switch slot.Backend {
 	case store.BackendPassphrase:
-		passphrase, err := a.Ask(ctx, "Passphrase: ", true)
+		passphrase, err := a.ReadLine(ctx, "Passphrase", true)
 		if err != nil {
 			return nil, fmt.Errorf("read passphrase: %w", err)
 		}
 		return crypto.KeyFromPassphrase(passphrase, slot.Salt), nil
 	case store.BackendFIDO2:
-		// Said before the guidance, so an absent key reads as what it is and the next slot gets its turn.
 		device, err := fido2.DeviceWithCredential(ctx, slot.Credential)
 		if err != nil {
-			say("%s: %v", slot.Label, err)
-			return nil, err
+			return nil, fmt.Errorf("find security key: %w", err)
 		}
 		if !slot.PIN {
 			pin = nil
 		} else if pin == nil {
-			if pin, err = a.Ask(ctx, "PIN for "+slot.Label+": ", true); err != nil {
+			if pin, err = a.ReadLine(ctx, "PIN for "+slot.Label, true); err != nil {
 				return nil, fmt.Errorf("read PIN: %w", err)
 			}
 			defer clear(pin)
@@ -747,7 +745,7 @@ func readTTY(ctx context.Context, label string, isHidden bool) (_ []byte, err er
 		return nil, fmt.Errorf("open terminal: %w", err)
 	}
 	defer func() { err = errors.Join(err, tty.Close()) }()
-	if _, err := fmt.Fprint(tty, label); err != nil {
+	if _, err := fmt.Fprint(tty, label+": "); err != nil {
 		return nil, fmt.Errorf("write prompt: %w", err)
 	}
 	if !isHidden {
@@ -779,7 +777,7 @@ func readTTY(ctx context.Context, label string, isHidden bool) (_ []byte, err er
 // readSecret reads from stdin, never from an argument: arguments show in ps and in shell history.
 func readSecret() ([]byte, error) {
 	if term.IsTerminal(int(os.Stdin.Fd())) {
-		return readTTY(context.Background(), "Secret: ", true)
+		return readTTY(context.Background(), "Secret", true)
 	}
 	value, err := io.ReadAll(os.Stdin)
 	if err != nil {
@@ -860,7 +858,7 @@ func (a App) readLoginCallback(ctx context.Context, loginURL, redirectURL string
 
 // readLoginPaste accepts a code, code#state, or the full callback URL from the browser.
 func (a App) readLoginPaste(ctx context.Context, redirect *url.URL, state string) (url.Values, error) {
-	answer, err := a.Ask(ctx, "Paste the code or complete callback URL from the browser: ", false)
+	answer, err := a.ReadLine(ctx, "Paste the code or complete callback URL from the browser", false)
 	if err != nil {
 		return nil, fmt.Errorf("read code: %w", err)
 	}

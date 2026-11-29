@@ -23,10 +23,10 @@ import (
 )
 
 const (
-	// BackendPassphrase derives the master key from a passphrase that the user types.
+	// BackendPassphrase derives the wrapping key from a passphrase that the user types.
 	BackendPassphrase Backend = "passphrase"
 
-	// BackendFIDO2 derives the master key from the hmac-secret of a FIDO2 security key.
+	// BackendFIDO2 derives the wrapping key from the hmac-secret of a FIDO2 security key.
 	BackendFIDO2 Backend = "fido2"
 
 	KindStatic Kind = "static" // a secret that the user imported, such as an API key
@@ -74,7 +74,7 @@ var (
 	namePattern = regexp.MustCompile(`^[a-z0-9-]+$`)
 )
 
-// Backend names the way the master key is obtained.
+// Backend names the way the wrapping key is obtained.
 type Backend string
 
 // Kind tells an imported secret from an OAuth token, so a login can never replace an imported secret.
@@ -95,7 +95,7 @@ type Slot struct {
 	Salt        []byte  // for the key derivation: Argon2 for a passphrase, hmac-secret for a FIDO2 key
 	Credential  []byte  // FIDO2 credential id; empty for a passphrase
 	PIN         bool    // the FIDO2 key is asked for its PIN, not just a touch
-	WrappedDBEK []byte  // database key, sealed with the wrapping key
+	WrappedDBEK []byte  // DBEK, sealed with the wrapping key
 	CreatedAt   string  // UTC, set by SQLite
 }
 
@@ -103,7 +103,7 @@ type Slot struct {
 type Secret struct {
 	Name      string   // unique name
 	Stub      string   // what a client holds in place of the value
-	Hosts     []string // where the value may be sent: hosts, or the token URL of a refresh token
+	Hosts     []string // hosts allowed to receive the value
 	CreatedAt string   // UTC, set by SQLite
 	Kind      Kind     // imported secret or OAuth token
 	sealed    []byte   // the value, encrypted with the DBEK
@@ -175,7 +175,6 @@ func Open(path string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-// Close releases the database.
 func (s *Store) Close() error {
 	if err := s.db.Close(); err != nil {
 		return fmt.Errorf("close database: %w", err)
@@ -183,7 +182,6 @@ func (s *Store) Close() error {
 	return nil
 }
 
-// GetMeta returns the settings.
 func (s *Store) GetMeta(ctx context.Context) (Meta, error) {
 	var m Meta
 	err := s.db.QueryRowContext(ctx, `SELECT ca_cert, ca_key FROM meta`).Scan(&m.CACert, &m.CAKey)

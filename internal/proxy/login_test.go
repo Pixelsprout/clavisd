@@ -125,7 +125,7 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 		}
 	})
 	// No provider registry and no retained refresh state survive the restart.
-	f.proxy = &Proxy{Store: reopened, DBEK: f.proxy.DBEK, AuditKey: f.proxy.AuditKey, CA: f.proxy.CA, Ask: f.proxy.Ask, Transport: f.proxy.Transport}
+	f.proxy = &Proxy{Store: reopened, DBEK: f.proxy.DBEK, AuditKey: f.proxy.AuditKey, CA: f.proxy.CA, Approve: f.proxy.Approve, Transport: f.proxy.Transport}
 	f.serve(t)
 	for range 2 {
 		if status := f.get(t, f.bound.URL+"/mcp", false); status != http.StatusOK {

@@ -31,7 +31,7 @@ func TestSecretLifecycle(t *testing.T) {
 	var out bytes.Buffer
 	app := App{
 		DBPath:     filepath.Join(t.TempDir(), "clavis.db"),
-		Ask:        func(context.Context, string, bool) ([]byte, error) { return []byte(passphrase), nil },
+		ReadLine:   func(context.Context, string, bool) ([]byte, error) { return []byte(passphrase), nil },
 		ReadSecret: func() ([]byte, error) { return []byte("token\n"), nil },
 		Out:        &out,
 	}
@@ -56,8 +56,8 @@ func TestSecretLifecycle(t *testing.T) {
 		t.Fatalf("printed %q, want a stub", out.String())
 	}
 	out.Reset()
-	if err := app.List(ctx); err != nil || !strings.Contains(out.String(), "api.github.com") {
-		t.Fatalf("List printed %q, %v", out.String(), err)
+	if err := app.ListSecrets(ctx); err != nil || !strings.Contains(out.String(), "api.github.com") {
+		t.Fatalf("ListSecrets printed %q, %v", out.String(), err)
 	}
 	if err := app.Delete(ctx, "github"); err != nil {
 		t.Fatal(err)
@@ -101,7 +101,7 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 		DBPath:    filepath.Join(t.TempDir(), "clavis.db"),
 		Providers: map[string]oauth.Provider{"acme": acme},
 		Out:       &out,
-		Ask: func(_ context.Context, label string, isHidden bool) ([]byte, error) {
+		ReadLine: func(_ context.Context, label string, isHidden bool) ([]byte, error) {
 			if !strings.HasPrefix(label, "Paste") {
 				return []byte("correct horse"), nil
 			}
@@ -147,6 +147,13 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 	secrets, err := st.ListSecrets(ctx)
 	if err != nil || len(secrets) != 1 || secrets[0].Kind != store.KindOAuth || secrets[0].Hosts[0] != "api.acme.test" {
 		t.Fatalf("stored %+v, %v", secrets, err)
+	}
+}
+
+func TestMCPNameUsesConfiguredProviders(t *testing.T) {
+	app := App{Providers: map[string]oauth.Provider{"custom": {}}}
+	if err := app.LoginMCP(t.Context(), "custom", "https://mcp.example", ""); err == nil || !strings.Contains(err.Error(), "reserved for agent login") {
+		t.Fatalf("configured provider name was not reserved: %v", err)
 	}
 }
 
@@ -267,8 +274,8 @@ func testMCPLogin(t *testing.T, input string) {
 		}
 	}
 	app := App{
-		DBPath: filepath.Join(t.TempDir(), "clavis.db"), Out: &out, MCPClient: client,
-		Ask: func(ctx context.Context, _ string, hidden bool) ([]byte, error) {
+		DBPath: filepath.Join(t.TempDir(), "clavis.db"), Out: &out, MCPClient: client, Providers: oauth.Providers,
+		ReadLine: func(ctx context.Context, _ string, hidden bool) ([]byte, error) {
 			if !hidden {
 				visit(printedLoginURL())
 				if input == "callback" {
@@ -455,7 +462,7 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 				app := App{
 					DBPath: filepath.Join(t.TempDir(), "clavis.db"), Out: &out,
 					Providers: map[string]oauth.Provider{name: agent},
-					Ask: func(ctx context.Context, _ string, hidden bool) ([]byte, error) {
+					ReadLine: func(ctx context.Context, _ string, hidden bool) ([]byte, error) {
 						if hidden {
 							return []byte("test passphrase"), nil
 						}
@@ -513,7 +520,7 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 
 func TestLoginCallbackRejectsUnrelatedRequests(t *testing.T) {
 	redirect := unusedCallbackURL(t) + "/callback"
-	app := App{Ask: func(ctx context.Context, _ string, _ bool) ([]byte, error) {
+	app := App{ReadLine: func(ctx context.Context, _ string, _ bool) ([]byte, error) {
 		valid := redirect + "?code=browser-code&state=expected"
 		for _, request := range []struct {
 			method, address, host string
@@ -554,7 +561,7 @@ func TestLoginCallbackStopsBothInputs(t *testing.T) {
 			redirect := unusedCallbackURL(t) + "/callback"
 			reading, stopped := make(chan struct{}), make(chan struct{})
 			paste := make(chan []byte, 1)
-			app := App{Out: io.Discard, Ask: func(ctx context.Context, _ string, _ bool) ([]byte, error) {
+			app := App{Out: io.Discard, ReadLine: func(ctx context.Context, _ string, _ bool) ([]byte, error) {
 				close(reading)
 				defer close(stopped)
 				select {
@@ -603,7 +610,7 @@ func TestLoginCallbackCancellationAndBusyPort(t *testing.T) {
 			redirect := unusedCallbackURL(t) + "/callback"
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 			defer cancel()
-			app := App{Ask: func(ctx context.Context, label string, hidden bool) ([]byte, error) {
+			app := App{ReadLine: func(ctx context.Context, label string, hidden bool) ([]byte, error) {
 				if !timeout {
 					cancel()
 				}
@@ -630,7 +637,7 @@ func TestLoginCallbackCancellationAndBusyPort(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	app := App{Ask: func(context.Context, string, bool) ([]byte, error) { return []byte("pasted-code#expected"), nil }}
+	app := App{ReadLine: func(context.Context, string, bool) ([]byte, error) { return []byte("pasted-code#expected"), nil }}
 	query, err := app.readLoginCallback(t.Context(), "https://auth.example/authorize?state=expected", "http://"+listener.Addr().String()+"/callback")
 	if err != nil || query.Get("code") != "pasted-code" {
 		t.Fatalf("busy port fallback = %v, %v", query, err)
@@ -657,13 +664,13 @@ func TestMCPSetupQuotesTheServerURL(t *testing.T) {
 	}
 }
 
-func TestLogsPrintsNewestFirstAndAuditPrintsOnlyFailedEntries(t *testing.T) {
+func TestListAuditAndVerifyAudit(t *testing.T) {
 	ctx := t.Context()
 	var out bytes.Buffer
 	app := App{
-		DBPath: filepath.Join(t.TempDir(), "clavis.db"),
-		Ask:    func(context.Context, string, bool) ([]byte, error) { return []byte("correct horse"), nil },
-		Out:    &out,
+		DBPath:   filepath.Join(t.TempDir(), "clavis.db"),
+		ReadLine: func(context.Context, string, bool) ([]byte, error) { return []byte("correct horse"), nil },
+		Out:      &out,
 	}
 	if err := app.Init(ctx, "passphrase"); err != nil {
 		t.Fatal(err)
@@ -695,20 +702,20 @@ func TestLogsPrintsNewestFirstAndAuditPrintsOnlyFailedEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := app.Logs(ctx, 1); err != nil || !strings.Contains(out.String(), "deny") || strings.Contains(out.String(), "allow-once") {
-		t.Fatalf("Logs printed %q, %v; want only the newest entry", out.String(), err)
+	if err := app.ListAudit(ctx, 1); err != nil || !strings.Contains(out.String(), "deny") || strings.Contains(out.String(), "allow-once") {
+		t.Fatalf("ListAudit printed %q, %v; want only the newest entry", out.String(), err)
 	}
 	out.Reset()
-	if err := app.Audit(ctx); err != nil || out.String() != "2 entries, chain intact\n" {
-		t.Fatalf("Audit printed %q, %v", out.String(), err)
+	if err := app.VerifyAudit(ctx); err != nil || out.String() != "2 entries, chain intact\n" {
+		t.Fatalf("VerifyAudit printed %q, %v", out.String(), err)
 	}
 	out.Reset()
 	// A key that did not write the chain stands in for a changed entry.
 	if err := st.AppendAudit(ctx, []byte("another key"), store.AuditEntry{Secret: "forged"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.Audit(ctx); err == nil || !strings.Contains(out.String(), "forged") || strings.Contains(out.String(), "github") {
-		t.Fatalf("Audit printed %q, %v; want only the failed entry", out.String(), err)
+	if err := app.VerifyAudit(ctx); err == nil || !strings.Contains(out.String(), "forged") || strings.Contains(out.String(), "github") {
+		t.Fatalf("VerifyAudit printed %q, %v; want only the failed entry", out.String(), err)
 	}
 }
 
@@ -739,13 +746,13 @@ func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 	ctx := t.Context()
 	fakeFIDO2(t, "key-A")
 	q := &answers{queue: []string{"1", "", "1", "1234"}} // the one key, keep the name, PIN and touch, the PIN
-	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), Ask: q.ask, Out: &bytes.Buffer{}, Interactive: true}
+	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), ReadLine: q.readLine, Out: &bytes.Buffer{}, Interactive: true}
 	if err := app.Init(ctx, "fido2"); err != nil {
 		t.Fatal(err)
 	}
 	// Unlocking asks the PIN and nothing else.
 	var asked []string
-	app.Ask = func(_ context.Context, label string, _ bool) ([]byte, error) {
+	app.ReadLine = func(_ context.Context, label string, _ bool) ([]byte, error) {
 		asked = append(asked, label)
 		return []byte("1234"), nil
 	}
@@ -764,7 +771,7 @@ func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 	if err != nil || len(dbek) != crypto.KeySize || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || string(slots[0].Credential) != "cred-1" || !slots[0].PIN {
 		t.Fatalf("unlock: %+v, %d-byte DBEK, %v", slots, len(dbek), err)
 	}
-	if len(asked) != 1 || asked[0] != "PIN for test key: " {
+	if len(asked) != 1 || asked[0] != "PIN for test key" {
 		t.Fatalf("unlock asked %q", asked)
 	}
 	fakeFIDO2(t, "key-B")
@@ -780,13 +787,13 @@ func TestInitRejectsAnUnknownBackend(t *testing.T) {
 	}
 }
 
-// answers scripts the terminal: each Ask returns the next answer, and records every label.
+// answers scripts the terminal: each ReadLine returns the next answer, and records every label.
 type answers struct {
 	queue  []string
 	labels []string
 }
 
-func (q *answers) ask(_ context.Context, label string, _ bool) ([]byte, error) {
+func (q *answers) readLine(_ context.Context, label string, _ bool) ([]byte, error) {
 	q.labels = append(q.labels, label)
 	if len(q.queue) == 0 {
 		return nil, errors.New("asked more than scripted")
@@ -801,7 +808,7 @@ func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
 	fakeFIDO2(t, "key-A")
 	// init with no backend picks fido2 from the menu; two keys listed, the second is chosen.
 	q := &answers{queue: []string{"2", "2", ""}}
-	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), Ask: q.ask, Out: &bytes.Buffer{}, Interactive: true}
+	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), ReadLine: q.readLine, Out: &bytes.Buffer{}, Interactive: true}
 	twoKeys(t)
 	if err := app.Init(ctx, ""); err != nil {
 		t.Fatal(err)
@@ -841,7 +848,7 @@ func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
 	if err := app.Import(ctx, "", "api.github.com"); err == nil || !strings.Contains(err.Error(), "missing --name") {
 		t.Fatalf("non-interactive import: %v", err)
 	}
-	fresh := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), Ask: q.ask, Out: &bytes.Buffer{}}
+	fresh := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), ReadLine: q.readLine, Out: &bytes.Buffer{}}
 	if err := fresh.Init(ctx, ""); err == nil || !strings.Contains(err.Error(), "no terminal") {
 		t.Fatalf("non-interactive init: %v", err)
 	}
@@ -862,9 +869,9 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	passphrase := "correct horse"
 	var out bytes.Buffer
 	app := App{
-		DBPath: filepath.Join(t.TempDir(), "clavis.db"),
-		Ask:    func(context.Context, string, bool) ([]byte, error) { return []byte(passphrase), nil },
-		Out:    &out,
+		DBPath:   filepath.Join(t.TempDir(), "clavis.db"),
+		ReadLine: func(context.Context, string, bool) ([]byte, error) { return []byte(passphrase), nil },
+		Out:      &out,
 	}
 	if err := app.Init(ctx, "passphrase"); err != nil {
 		t.Fatal(err)
@@ -883,7 +890,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	// A key is enrolled with the passphrase as proof; from then on the key opens the database alone.
 	fakeFIDO2(t, "key-A")
 	q0 := &answers{queue: []string{passphrase, "1", "", "1", "1234"}} // passphrase as proof, the one key, keep the name, PIN and touch, the PIN
-	app.Ask, app.Interactive = q0.ask, true
+	app.ReadLine, app.Interactive = q0.readLine, true
 	if err := app.Enroll(ctx, "fido2", false); err != nil {
 		t.Fatal(err)
 	}
@@ -894,7 +901,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 		}
 		return []byte("1234"), nil
 	}
-	app.Ask = pinOnly
+	app.ReadLine = pinOnly
 	if _, _, err := app.unlock(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -919,7 +926,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := &answers{queue: []string{"1"}}
-	app.Ask, app.Interactive = q.ask, true
+	app.ReadLine, app.Interactive = q.readLine, true
 	if err := app.Delete(ctx, ""); err != nil || !strings.Contains(q.labels[0], "1) github  api.github.com") {
 		t.Fatalf("delete menu: %q, %v", q.labels, err)
 	}
@@ -934,7 +941,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 
 	// A generated recovery passphrase is printed once and opens the database when the key is gone.
 	out.Reset()
-	app.Ask = pinOnly
+	app.ReadLine = pinOnly
 	if err := app.Enroll(ctx, "passphrase", true); err != nil {
 		t.Fatal(err)
 	}
@@ -943,7 +950,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 		t.Fatalf("no recovery passphrase printed:\n%s", out.String())
 	}
 	t.Setenv("PATH", t.TempDir()) // no fido2 tools: the key slot fails and the passphrase is asked
-	app.Ask = func(context.Context, string, bool) ([]byte, error) { return []byte(recovery[1]), nil }
+	app.ReadLine = func(context.Context, string, bool) ([]byte, error) { return []byte(recovery[1]), nil }
 	if _, dbek, err := app.unlock(ctx); err != nil || len(dbek) != crypto.KeySize {
 		t.Fatalf("unlock with the recovery passphrase: %v", err)
 	}

@@ -51,11 +51,11 @@ func AuthorizeMCP(ctx context.Context, client *http.Client, address, scope strin
 		},
 	})
 	if err != nil {
-		return Login{}, err
+		return Login{}, fmt.Errorf("configure MCP authorization: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
-		return Login{}, err
+		return Login{}, fmt.Errorf("create MCP request: %w", err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

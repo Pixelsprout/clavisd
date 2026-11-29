@@ -2,7 +2,6 @@ package fido2
 
 import (
 	"bytes"
-	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,8 +115,28 @@ func TestNoKeyAndNoToolsFail(t *testing.T) {
 	}
 }
 
-func TestInputIsBase64Lines(t *testing.T) {
-	if _, err := base64.StdEncoding.DecodeString(b64Encode([]byte("x"))); err != nil {
+func TestEnrollValidatesTheCredentialIDField(t *testing.T) {
+	dir := t.TempDir()
+	script := "#!/bin/sh\nprintf '%s\\n' hash rp packed auth \"$CLAVIS_TEST_CREDENTIAL_ID\" cHVia2V5 c2ln\n"
+	if err := os.WriteFile(filepath.Join(dir, "fido2-cred"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	for _, tt := range []struct{ name, encoded, wantError string }{
+		{"valid", "Y3JlZC1pZA==", ""},
+		{"empty", "", "empty credential id"},
+		{"invalid", "!invalid!", "credential id"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("CLAVIS_TEST_CREDENTIAL_ID", tt.encoded)
+			id, err := Enroll(t.Context(), "/dev/test-key", nil)
+			if tt.wantError == "" {
+				if err != nil || string(id) != "cred-id" {
+					t.Fatalf("Enroll = %q, %v", id, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantError) || strings.Contains(err.Error(), "%!") {
+				t.Fatalf("Enroll = %q, %v; want %s", id, err, tt.wantError)
+			}
+		})
 	}
 }

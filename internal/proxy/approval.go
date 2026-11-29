@@ -33,21 +33,15 @@ func (p *Proxy) approve(req *http.Request, sec store.Secret) prompt.Decision {
 	if _, ok := p.grants.Load(grant); ok {
 		return sessionGrant
 	}
-	decision := p.ask(req, fmt.Sprintf("Use secret %q?", sec.Name))
-	if decision == prompt.AllowSession {
-		p.grants.Store(grant, true)
-	}
-	return decision
-}
-
-// ask shows the dialog. The caller holds the dialog lock.
-func (p *Proxy) ask(req *http.Request, question string) prompt.Decision {
-	decision, err := p.Ask(req.Context(), prompt.Request{
-		Question: question, Method: req.Method, Host: store.HostOf(req.URL), Path: req.URL.RequestURI(),
+	decision, err := p.Approve(req.Context(), prompt.Request{
+		Question: fmt.Sprintf("Use secret %q?", sec.Name), Method: req.Method, Host: store.HostOf(req.URL), Path: req.URL.RequestURI(),
 	})
 	if err != nil {
-		slog.Error("Ask for approval", "error", err)
+		slog.Error("Request approval", "error", err)
 		return promptFailed
+	}
+	if decision == prompt.AllowSession {
+		p.grants.Store(grant, true)
 	}
 	return decision
 }

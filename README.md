@@ -6,12 +6,12 @@ Credential-injecting HTTPS proxy. Your secrets never enter the sandbox.
 
 Run coding agents, `gh`, or any script that talks to an API, in a sandbox
 without giving it a single real API key or login. Each tool holds a
-placeholder. Clavis sits on the host as an HTTPS proxy, spots the placeholder
+stub. Clavis sits on the host as an HTTPS proxy, spots the stub
 on its way out, asks you, and puts the real secret in the request.
 
 There is nothing in the sandbox to exfiltrate. A supply-chain worm like
 Shai-Hulud, which harvested npm, GitHub and cloud credentials from developer
-machines, finds placeholders that work only through the proxy and only for the
+machines, finds stubs that work only through the proxy and only for the
 hosts you bound them to.
 
 ## Why
@@ -205,9 +205,9 @@ container and reaches clavisd over the network. Clavis protects secrets from a
 compromised sandbox. It does not protect against a compromised host, and while a
 session grant is active the sandbox can make any request to the bound host.
 
-**At rest.** Secrets are encrypted with AES-256-GCM under a database key that
-never leaves memory unwrapped. The database key is wrapped by one or more key
-slots, LUKS-style:
+**At rest.** Secrets are encrypted with AES-256-GCM under a database encryption key (DBEK).
+The DBEK never leaves memory unwrapped. One or more key slots wrap the DBEK,
+LUKS-style:
 
 - a passphrase, through Argon2id;
 - a FIDO2 security key, through the CTAP2 `hmac-secret` extension and

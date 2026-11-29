@@ -29,12 +29,12 @@ func findStubs(req *http.Request) []string {
 
 // fillStub swaps the stub of sec for value in every place that findStubs searches.
 func fillStub(req *http.Request, sec store.Secret, value string) {
-	placeholder := regexp.QuoteMeta(sec.Stub)
+	stubPattern := regexp.QuoteMeta(sec.Stub)
 	if sec.Kind == store.KindOAuth {
 		// A tool may hold a login as a JWT with the stub as its signature. The whole JWT is replaced then.
-		placeholder = `(?:[\w-]+\.[\w-]+\.)?` + placeholder
+		stubPattern = `(?:[\w-]+\.[\w-]+\.)?` + stubPattern
 	}
-	pattern := regexp.MustCompile(placeholder)
+	pattern := regexp.MustCompile(stubPattern)
 	for _, values := range req.Header {
 		for i, headerValue := range values {
 			if credentials, ok := decodeBasic(headerValue); ok {

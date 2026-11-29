@@ -29,9 +29,6 @@ var (
 
 	// errTimeout means that nobody answered the dialog in time.
 	errTimeout = errors.New("approval timed out")
-
-	// errClientGone means that the client gave up while its request waited for approval.
-	errClientGone = errors.New("client gave up")
 )
 
 const (
@@ -57,12 +54,12 @@ type Proxy struct {
 	buffered     atomic.Int64                // bytes of request bodies in memory, within maxBufferedTotal
 	dialogMu     sync.Mutex                  // one dialog at a time
 	refreshMu    sync.Mutex                  // one token refresh at a time
-	certsMu      sync.Mutex                  // guards signed
+	certsMu      sync.Mutex                  // guards certificates
 	unlockMu     sync.Mutex                  // one unlock at a time
 	// Unlock supplies DBEK, AuditKey and CA on the first connection; nil when they are set directly.
 	Unlock func(context.Context) (dbek, auditKey []byte, ca tls.Certificate, err error)
 	// Shows the approval dialog
-	Ask func(context.Context, prompt.Request) (prompt.Decision, error)
+	Approve func(context.Context, prompt.Request) (prompt.Decision, error)
 }
 
 // Handler returns the HTTP proxy that clients connect to.
@@ -233,8 +230,6 @@ func blocked(w http.ResponseWriter, req *http.Request, err error) {
 		status, level = http.StatusForbidden, slog.LevelInfo
 	case errors.Is(err, errTimeout):
 		status, level = http.StatusGatewayTimeout, slog.LevelInfo
-	case errors.Is(err, errClientGone):
-		level = slog.LevelDebug // nobody is there to read the answer
 	}
 	slog.Log(req.Context(), level, "Request blocked", "method", req.Method, "host", req.URL.Host, "status", status, "error", err)
 	// The client gets the status only. The cause stays in the log.
