@@ -388,7 +388,7 @@ func (a App) Serve(ctx context.Context, listen string) error {
 	a.Notify = prompt.Notice
 	p := &proxy.Proxy{Store: a.Store, Unlock: a.keys, Ask: prompt.Ask, Providers: a.Providers}
 	slog.Info("Clavis "+a.Version+" listening", "addr", listen)
-	server := &http.Server{Addr: listen, Handler: p.Handler()}
+	server := &http.Server{Addr: listen, Handler: p.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	if err := server.ListenAndServe(); err != nil {
 		return fmt.Errorf("serve: %w", err)
 	}

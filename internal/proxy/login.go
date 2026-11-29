@@ -115,11 +115,7 @@ func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, err
 	// A client that hangs up must not lose a refresh token that the provider has already replaced.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	client := http.DefaultClient
-	if p.Transport != nil {
-		client = &http.Client{Transport: p.Transport}
-	}
-	login, err = provider.Refresh(ctx, client, login)
+	login, err = provider.Refresh(ctx, &http.Client{Transport: p.Transport}, login)
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("ask provider: %w", err)
 	}

@@ -67,17 +67,16 @@ type Proxy struct {
 
 // Handler returns the HTTP proxy that clients connect to.
 func (p *Proxy) Handler() http.Handler {
-	transport := p.Transport
-	if transport == nil {
-		transport = http.DefaultTransport.(*http.Transport).Clone()
-		transport.Proxy = nil
+	if p.Transport == nil {
+		p.Transport = http.DefaultTransport.(*http.Transport).Clone()
+		p.Transport.Proxy = nil
 	}
 	errorLog := slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn)
 
 	// forward sends a request to its host and copies the answer back.
 	forward := &httputil.ReverseProxy{
 		Rewrite:   func(r *httputil.ProxyRequest) { r.Out.URL.RawQuery = r.In.URL.RawQuery },
-		Transport: transport,
+		Transport: p.Transport,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if !errors.Is(err, context.Canceled) {
 				slog.Warn("Upstream request failed", "method", r.Method, "host", r.URL.Host, "error", err)
@@ -94,6 +93,8 @@ func (p *Proxy) Handler() http.Handler {
 			p.serve(w, r, forward)
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute, // a 32 MiB body on a slow link
+		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          errorLog,
 	}
 	go func() { _ = inner.Serve(decrypted) }()
