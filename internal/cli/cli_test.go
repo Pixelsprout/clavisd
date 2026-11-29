@@ -211,8 +211,14 @@ func fakeFIDO2(t *testing.T, key string) {
 		}
 	}
 	write("fido2-token", "#!/bin/sh\ncase \"$1\" in -I) case \"$2\" in *nopin*) echo 'options: rk, up, noclientPin';; *) echo 'options: rk, up, clientPin';; esac; exit 0;; esac\necho '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'\n")
-	write("fido2-cred", "#!/bin/sh\nread h; read r; read u; read i\necho $h; echo $r; echo packed; echo YXV0aA==; echo Y3JlZC0x; echo cHVi; echo c2ln\n")
-	write("fido2-assert", "#!/bin/sh\nread h; read r; read c; read s\necho $h; echo $r; echo YXV0aA==; echo c2ln\n"+
+	// Input comes from the -i file; a key with a PIN reads it from stdin, as the real tools do without a terminal.
+	fromFile := "while [ $# -gt 1 ]; do case \"$1\" in -i) exec 3<\"$2\";; esac; shift; done\n"
+	write("fido2-cred", "#!/bin/sh\neval \"device=\\${$#}\"\n"+fromFile+"read h <&3; read r <&3; read u <&3; read i <&3\n"+
+		"case \"$device\" in *nopin*) ;; *) read pin; [ -n \"$pin\" ] || { echo 'PIN required' >&2; exit 1; } ;; esac\n"+
+		"echo $h; echo $r; echo packed; echo YXV0aA==; echo Y3JlZC0x; echo cHVi; echo c2ln\n")
+	write("fido2-assert", "#!/bin/sh\nall=\"$*\"\n"+fromFile+"read h <&3; read r <&3; read c <&3; read s <&3\n"+
+		"case \"$all\" in *pin=true*) read pin; [ -n \"$pin\" ] || { echo 'PIN required' >&2; exit 1; } ;; esac\n"+
+		"echo $h; echo $r; echo YXV0aA==; echo c2ln\n"+
 		"printf '%s' \"$s$c"+key+"\" | sha256sum | cut -c1-64 | xxd -r -p | base64 -w0; echo\n")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
@@ -220,12 +226,14 @@ func fakeFIDO2(t *testing.T, key string) {
 func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 	ctx := t.Context()
 	fakeFIDO2(t, "key-A")
-	q := &answers{queue: []string{"1", "", "1"}} // the one key, keep the name, PIN and touch
+	q := &answers{queue: []string{"1", "", "1", "1234"}} // the one key, keep the name, PIN and touch, the PIN
 	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), Ask: q.ask, Out: &bytes.Buffer{}, Interactive: true}
 	if err := app.Init(ctx, "fido2"); err != nil {
 		t.Fatal(err)
 	}
-	app.Ask = func(string, bool) ([]byte, error) { t.Fatal("asked on the terminal"); return nil, nil }
+	// Unlocking asks the PIN and nothing else.
+	var asked []string
+	app.Ask = func(label string, _ bool) ([]byte, error) { asked = append(asked, label); return []byte("1234"), nil }
 	st, err := store.Open(app.DBPath)
 	if err != nil {
 		t.Fatal(err)
@@ -240,6 +248,9 @@ func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 	slots, _ := st.Slots(ctx)
 	if err != nil || len(dbek) != crypto.KeySize || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || string(slots[0].Credential) != "cred-1" || !slots[0].PIN {
 		t.Fatalf("unlock: %+v, %d-byte DBEK, %v", slots, len(dbek), err)
+	}
+	if len(asked) != 1 || asked[0] != "PIN for test key: " {
+		t.Fatalf("unlock asked %q", asked)
 	}
 	fakeFIDO2(t, "key-B")
 	if _, _, err := app.unlock(ctx); err == nil {
@@ -356,16 +367,19 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 
 	// A key is enrolled with the passphrase as proof; from then on the key opens the database alone.
 	fakeFIDO2(t, "key-A")
-	q0 := &answers{queue: []string{passphrase, "1", "", "1"}} // passphrase as proof, the one key, keep the name, PIN and touch
+	q0 := &answers{queue: []string{passphrase, "1", "", "1", "1234"}} // passphrase as proof, the one key, keep the name, PIN and touch, the PIN
 	app.Ask, app.Interactive = q0.ask, true
 	if err := app.Enroll(ctx, "fido2", false); err != nil {
 		t.Fatal(err)
 	}
 	app.Interactive = false
-	app.Ask = func(string, bool) ([]byte, error) {
-		t.Fatal("asked for the passphrase with a key plugged in")
-		return nil, nil
+	pinOnly := func(label string, _ bool) ([]byte, error) {
+		if !strings.HasPrefix(label, "PIN for") {
+			t.Fatalf("asked %q with a key plugged in", label)
+		}
+		return []byte("1234"), nil
 	}
+	app.Ask = pinOnly
 	if _, _, err := app.unlock(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -405,6 +419,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 
 	// A generated recovery passphrase is printed once and opens the database when the key is gone.
 	out.Reset()
+	app.Ask = pinOnly
 	if err := app.Enroll(ctx, "passphrase", true); err != nil {
 		t.Fatal(err)
 	}

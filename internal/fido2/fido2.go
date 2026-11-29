@@ -14,8 +14,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/reznik99/clavisd/internal/crypto"
 )
@@ -27,6 +29,11 @@ const (
 
 	// SaltSize is what the hmac-secret extension requires.
 	SaltSize = 32
+
+	// inputFD is where a tool reads its parameters: the first extra file run gives it, which Go puts at
+	// descriptor 3. Stdin is kept for the PIN, which the tool reads directly and a buffered stream would
+	// swallow.
+	inputFD = "/dev/fd/3"
 )
 
 // Device is one plugged-in key as fido2-token lists it.
@@ -38,9 +45,9 @@ type Device struct {
 }
 
 // Enroll runs authenticatorMakeCredential with the hmac-secret extension on device and returns the
-// credential id. The credential is not resident, so every later assertion must present the id. A key
-// with a PIN demands it here whatever the slot's unlock policy; fido2-cred asks when needed.
-func Enroll(ctx context.Context, device string) ([]byte, error) {
+// credential id. The credential is not resident, so every later assertion must present the id. A key with
+// a PIN may demand it here whatever the slot's unlock policy, so pin is the key's PIN or nil.
+func Enroll(ctx context.Context, device string, pin []byte) ([]byte, error) {
 	// Lines: client data hash, relying party id, user name, user id. None of them is a secret.
 	hash, err := crypto.RandomBytes(32)
 	if err != nil {
@@ -51,7 +58,7 @@ func Enroll(ctx context.Context, device string) ([]byte, error) {
 		return nil, err
 	}
 	input := strings.Join([]string{b64Encode(hash), rpID, rpID, b64Encode(userID)}, "\n") + "\n"
-	lines, err := run(ctx, "fido2-cred", []string{"-M", "-h", device}, input, false)
+	lines, err := run(ctx, "fido2-cred", []string{"-M", "-h", "-i", inputFD, device}, input, pin, false)
 	if err != nil {
 		return nil, err
 	}
@@ -68,9 +75,9 @@ func Enroll(ctx context.Context, device string) ([]byte, error) {
 
 // HMACSecret runs authenticatorGetAssertion with the hmac-secret extension on device, found by
 // DeviceWithCredential, and returns the extension output for salt. The device keeps two per-credential keys
-// and picks one by whether the user was verified, so pin must be the same on every call for a credential, or
-// one salt gives two secrets.
-func HMACSecret(ctx context.Context, device string, credentialID, salt []byte, pin bool) ([]byte, error) {
+// and picks one by whether the user was verified, so a credential must be asked with a PIN every time or
+// never, or one salt gives two secrets. pin is nil for never.
+func HMACSecret(ctx context.Context, device string, credentialID, salt, pin []byte) ([]byte, error) {
 	if len(salt) != SaltSize {
 		return nil, fmt.Errorf("salt is %d bytes, want %d", len(salt), SaltSize)
 	}
@@ -80,7 +87,8 @@ func HMACSecret(ctx context.Context, device string, credentialID, salt []byte, p
 		return nil, err
 	}
 	input := strings.Join([]string{b64Encode(hash), rpID, b64Encode(credentialID), b64Encode(salt)}, "\n") + "\n"
-	lines, err := run(ctx, "fido2-assert", []string{"-G", "-h", "-t", "pin=" + strconv.FormatBool(pin), device}, input, false)
+	args := []string{"-G", "-h", "-i", inputFD, "-t", "pin=" + strconv.FormatBool(pin != nil), device}
+	lines, err := run(ctx, "fido2-assert", args, input, pin, false)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +121,7 @@ func DeviceWithCredential(ctx context.Context, credentialID []byte) (string, err
 			return "", err
 		}
 		input := strings.Join([]string{b64Encode(hash), rpID, b64Encode(credentialID)}, "\n") + "\n"
-		_, err = run(ctx, "fido2-assert", []string{"-G", "-t", "up=false", device.Path}, input, true)
+		_, err = run(ctx, "fido2-assert", []string{"-G", "-i", inputFD, "-t", "up=false", device.Path}, input, nil, true)
 		if err == nil || !strings.Contains(err.Error(), "NO_CREDENTIALS") {
 			return device.Path, nil
 		}
@@ -123,7 +131,7 @@ func DeviceWithCredential(ctx context.Context, credentialID []byte) (string, err
 
 // ListDevices parses fido2-token -L, one "<path>: vendor=..., product=... (name)" line per key.
 func ListDevices(ctx context.Context) ([]Device, error) {
-	lines, err := run(ctx, "fido2-token", []string{"-L"}, "", false)
+	lines, err := run(ctx, "fido2-token", []string{"-L"}, "", nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +157,7 @@ func ListDevices(ctx context.Context) ([]Device, error) {
 // hasPIN reads the clientPin option from fido2-token -I. An option the key reports as unset is printed
 // with a "no" prefix, so "noclientPin" means no PIN and "clientPin" means one is set.
 func hasPIN(ctx context.Context, device string) (bool, error) {
-	lines, err := run(ctx, "fido2-token", []string{"-I", device}, "", true)
+	lines, err := run(ctx, "fido2-token", []string{"-I", device}, "", nil, true)
 	if err != nil {
 		return false, err
 	}
@@ -167,16 +175,28 @@ func hasPIN(ctx context.Context, device string) (bool, error) {
 	return false, nil
 }
 
-// run executes a tool with input on stdin and returns the non-empty lines of its stdout. Its stderr is
-// kept for the error and, unless quiet, echoed: that is where a wrong PIN or a missing touch is reported.
-// The PIN prompt itself opens the terminal directly.
-func run(ctx context.Context, tool string, args []string, input string, quiet bool) ([]string, error) {
+// run executes a tool and returns the non-empty lines of its stdout. The input goes to the tool on
+// inputFD and the PIN on stdin. The tool gets a session of its own, so it has no terminal to ask on and
+// reads the PIN from stdin, as a daemon needs. Stderr is kept for the error and, unless quiet, echoed:
+// that is where a wrong PIN or a missing touch is reported.
+func run(ctx context.Context, tool string, args []string, input string, pin []byte, quiet bool) (_ []string, err error) {
 	path, err := exec.LookPath(tool)
 	if err != nil {
 		return nil, fmt.Errorf("%s not found: install libfido2 (Homebrew) or fido2-tools (Linux)", tool)
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
-	cmd.Stdin = strings.NewReader(input)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	pinLine := append(slices.Clone(pin), '\n')
+	defer clear(pinLine)
+	cmd.Stdin = bytes.NewReader(pinLine)
+	if input != "" {
+		inputFile, err := pipeHolding(input)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { err = errors.Join(err, inputFile.Close()) }()
+		cmd.ExtraFiles = []*os.File{inputFile}
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if !quiet {
@@ -193,6 +213,20 @@ func run(ctx context.Context, tool string, args []string, input string, quiet bo
 		}
 	}
 	return lines, nil
+}
+
+// pipeHolding returns the read end of a pipe with text already in it. Text is a few hundred bytes, well
+// inside the pipe buffer.
+func pipeHolding(text string) (*os.File, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	_, err = w.WriteString(text)
+	if err = errors.Join(err, w.Close()); err != nil {
+		return nil, errors.Join(err, r.Close())
+	}
+	return r, nil
 }
 
 func b64Encode(b []byte) string { return base64.StdEncoding.EncodeToString(b) }

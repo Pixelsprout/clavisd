@@ -38,6 +38,10 @@ type Proxy struct {
 	Ask       func(context.Context, prompt.Request) (prompt.Decision, error) // shows the approval dialog
 	Transport *http.Transport                                                // reaches the real servers; nil uses the host's root CAs
 	Providers map[string]oauth.Provider                                      // where to refresh each login, by secret name
+	// Unlock supplies DBEK, AuditKey and CA on the first connection, when they are not set already.
+	Unlock func(context.Context) (dbek, auditKey []byte, ca tls.Certificate, err error)
+
+	unlock sync.Mutex // one unlock at a time
 
 	dialog  sync.Mutex                  // one dialog at a time
 	grants  sync.Map                    // secrets approved until restart, by name
@@ -56,7 +60,11 @@ func (p *Proxy) Handler() http.Handler {
 	}
 	// Every connection is decrypted: a stub can be in any request.
 	mitm := &goproxy.ConnectAction{Action: goproxy.ConnectMitm, TLSConfig: p.tlsConfig}
-	gp.OnRequest().HandleConnectFunc(func(host string, _ *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
+	gp.OnRequest().HandleConnectFunc(func(host string, ctx *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
+		if err := p.unlocked(ctx.Req.Context()); err != nil {
+			slog.Warn("Connection refused, database locked", "host", host, "error", err)
+			return goproxy.RejectConnect, host
+		}
 		return mitm, host
 	})
 	gp.OnRequest().DoFunc(func(req *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
@@ -164,4 +172,21 @@ func (p *Proxy) tlsConfig(host string, _ *goproxy.ProxyCtx) (*tls.Config, error)
 		p.signed[host] = cert
 	}
 	return &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12}, nil
+}
+
+// unlocked makes sure the keys are in memory, through Unlock on the first connection: that is when the
+// user is asked. Connections that arrive meanwhile wait for the same answer; after a failure the next one
+// asks again.
+func (p *Proxy) unlocked(ctx context.Context) error {
+	p.unlock.Lock()
+	defer p.unlock.Unlock()
+	if p.DBEK != nil {
+		return nil
+	}
+	dbek, auditKey, ca, err := p.Unlock(ctx)
+	if err != nil {
+		return err
+	}
+	p.DBEK, p.AuditKey, p.CA = dbek, auditKey, ca
+	return nil
 }

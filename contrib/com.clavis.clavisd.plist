@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- ~/Library/LaunchAgents/com.clavis.clavisd.plist, then: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.clavis.clavisd.plist -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.clavis.clavisd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/clavisd</string>
+		<string>serve</string>
+		<string>--listen</string>
+		<string>0.0.0.0:8177</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/tmp/clavisd.log</string>
+</dict>
+</plist>

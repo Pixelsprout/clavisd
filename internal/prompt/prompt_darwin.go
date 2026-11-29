@@ -1,6 +1,7 @@
 package prompt
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
@@ -13,6 +14,13 @@ const (
 	// script shows the dialog. The message is argument 1, so AppleScript never parses it.
 	script = `on run argv
 	display dialog (item 1 of argv) with title "Clavis" buttons {"` + labelDeny + `", "` + labelOnce + `", "` + labelSession + `"} default button "` + labelDeny + `" with icon POSIX file "` + lockIcon + `" giving up after ` + timeoutSeconds + `
+end run`
+
+	// passwordScript asks for a passphrase or PIN with a hidden answer and prints only the answer.
+	passwordScript = `on run argv
+	set answer to display dialog (item 1 of argv) with title "Clavis" default answer "" with hidden answer with icon POSIX file "` + lockIcon + `" giving up after ` + timeoutSeconds + `
+	if gave up of answer then error "nobody answered"
+	return text returned of answer
 end run`
 )
 
@@ -38,4 +46,26 @@ func Ask(ctx context.Context, r Request) (Decision, error) {
 	default:
 		return Deny, nil
 	}
+}
+
+// Password asks for a passphrase or PIN in a dialog, for a daemon with no terminal.
+func Password(label string) ([]byte, error) {
+	cmd := exec.CommandContext(context.Background(), "osascript", "-e", passwordScript, label)
+	cmd.Env = environment(osascriptEnv)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("password dialog: %w", err)
+	}
+	return bytes.TrimSuffix(out, []byte("\n")), nil
+}
+
+// Notice shows text as a notification, for a daemon with no terminal. It goes away by itself, so the
+// returned function has nothing to do.
+func Notice(text string) func() {
+	cmd := exec.CommandContext(context.Background(), "osascript", "-e", `on run argv
+	display notification (item 1 of argv) with title "Clavis"
+end run`, text)
+	cmd.Env = environment(osascriptEnv)
+	_ = cmd.Run()
+	return func() {}
 }

@@ -1,0 +1,14 @@
+# ~/.config/systemd/user/clavisd.service, then: systemctl --user enable --now clavisd
+# The sandbox must reach the port; listen on its network only if you can.
+[Unit]
+Description=Clavis credential proxy
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/clavisd serve --listen 0.0.0.0:8177
+Restart=on-failure
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=graphical-session.target

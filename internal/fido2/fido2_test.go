@@ -25,18 +25,24 @@ func fakeTools(t *testing.T, devices ...string) {
 		token = append(token, "echo '"+d+": vendor=0x1050, product=0x0407 (Yubico YubiKey)'")
 	}
 	write("fido2-token", strings.Join(token, "\n")+"\n")
+	// Both tools read their input from the -i file and, when a PIN is in play, a PIN of four or more
+	// characters from stdin, as the real ones do without a terminal.
 	write("fido2-cred", `#!/bin/sh
-read hash; read rp; read user; read userid
+while [ $# -gt 1 ]; do case "$1" in -i) exec 3<"$2";; esac; shift; done
+read hash <&3; read rp <&3; read user <&3; read userid <&3
+read pin; [ ${#pin} -ge 4 ] || { echo "fido2-cred: PIN required" >&2; exit 1; }
 echo "$hash"; echo "$rp"; echo packed; echo YXV0aGRhdGE=; echo Y3JlZC1pZC0x; echo cHVia2V5; echo c2ln
 `)
 	// The device is the last argument. One whose path says "other" holds no credential and refuses, as a
 	// stranger's key would. A probe (no -h) gets no hmac line; a real call gets one.
 	write("fido2-assert", `#!/bin/sh
-eval "device=\${$#}"
+all="$*"; eval "device=\${$#}"
 case "$device" in *other*) echo "fido2-assert: fido_dev_get_assert: FIDO_ERR_NO_CREDENTIALS" >&2; exit 1 ;; esac
-read hash; read rp; read cred; read salt
+while [ $# -gt 1 ]; do case "$1" in -i) exec 3<"$2";; esac; shift; done
+read hash <&3; read rp <&3; read cred <&3; read salt <&3
+case "$all" in *pin=true*) read pin; [ ${#pin} -ge 4 ] || { echo "fido2-assert: PIN required" >&2; exit 1; } ;; esac
 echo "$hash"; echo "$rp"; echo YXV0aGRhdGE=; echo c2ln
-case "$*" in *" -h "*) printf '%s' "$salt$cred" | sha256sum | cut -c1-64 | xxd -r -p | base64 -w0; echo ;; esac
+case "$all" in *" -h "*) printf '%s' "$salt$cred" | sha256sum | cut -c1-64 | xxd -r -p | base64 -w0; echo ;; esac
 `)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
@@ -48,7 +54,7 @@ func TestEnrollReturnsTheCredentialID(t *testing.T) {
 		devices[0].Description != "vendor=0x1050, product=0x0407" || !devices[0].PIN || devices[1].PIN {
 		t.Fatalf("Devices = %+v, %v", devices, err)
 	}
-	id, err := Enroll(t.Context(), devices[0].Path)
+	id, err := Enroll(t.Context(), devices[0].Path, []byte("1234"))
 	if err != nil || string(id) != "cred-id-1" {
 		t.Fatalf("Enroll = %q, %v", id, err)
 	}
@@ -60,7 +66,7 @@ func TestSecretAsksOnlyTheKeyThatHoldsTheCredential(t *testing.T) {
 	if err != nil || device != "/dev/hidraw9" {
 		t.Fatalf("DeviceWithCredential with a stranger's key first = %q, %v", device, err)
 	}
-	secret, err := HMACSecret(t.Context(), device, []byte("cred-id-1"), bytes.Repeat([]byte{1}, SaltSize), true)
+	secret, err := HMACSecret(t.Context(), device, []byte("cred-id-1"), bytes.Repeat([]byte{1}, SaltSize), []byte("1234"))
 	if err != nil || len(secret) != SaltSize {
 		t.Fatalf("Secret = %d bytes, %v", len(secret), err)
 	}
@@ -75,20 +81,27 @@ func TestSecretDependsOnTheSalt(t *testing.T) {
 	fakeTools(t, "/dev/hidraw9")
 	cred := []byte("cred-id-1")
 	salt := bytes.Repeat([]byte{1}, SaltSize)
-	first, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, salt, true)
+	pin := []byte("1234")
+	first, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, salt, pin)
 	if err != nil || len(first) != SaltSize {
 		t.Fatalf("Secret = %d bytes, %v", len(first), err)
 	}
-	again, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, salt, true)
+	again, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, salt, pin)
 	if err != nil || !bytes.Equal(first, again) {
 		t.Fatalf("the same salt gave a different secret: %v", err)
 	}
-	other, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, bytes.Repeat([]byte{2}, SaltSize), true)
+	other, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, bytes.Repeat([]byte{2}, SaltSize), pin)
 	if err != nil || bytes.Equal(first, other) {
 		t.Fatalf("another salt gave the same secret: %v", err)
 	}
-	if _, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, []byte("short"), true); err == nil {
+	if _, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, []byte("short"), pin); err == nil {
 		t.Fatal("a short salt was accepted")
+	}
+	if _, err := HMACSecret(t.Context(), "/dev/hidraw9", cred, salt, []byte("12")); err == nil || !strings.Contains(err.Error(), "PIN") {
+		t.Fatalf("a short PIN: %v", err)
+	}
+	if _, err := HMACSecret(t.Context(), "/dev/nopin10", cred, salt, nil); err != nil {
+		t.Fatalf("no PIN: %v", err)
 	}
 }
 

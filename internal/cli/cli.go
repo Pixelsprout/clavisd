@@ -50,6 +50,7 @@ type App struct {
 	ReadSecret  func() ([]byte, error)                            // reads the secret to import
 	Out         io.Writer                                         // where command output goes
 	Interactive bool                                              // a terminal is attached: missing flags are asked for
+	Notify      func(text string) func()                          // shows guidance until the returned function is called; nil means stderr
 }
 
 // Default wires the App to the terminal. CLAVIS_DB overrides the database path.
@@ -315,6 +316,25 @@ func (a App) Login(ctx context.Context, name string) error {
 	return nil
 }
 
+// keys unlocks the database and derives what the proxy needs from it.
+func (a App) keys(ctx context.Context) (dbek, auditKey []byte, ca tls.Certificate, err error) {
+	meta, dbek, err := a.unlock(ctx)
+	if err != nil {
+		return nil, nil, tls.Certificate{}, fmt.Errorf("unlock database: %w", err)
+	}
+	caKey, err := crypto.Open(dbek, meta.CAKey, aadCAKey)
+	if err != nil {
+		return nil, nil, tls.Certificate{}, fmt.Errorf("decrypt CA key: %w", err)
+	}
+	if ca, err = tls.X509KeyPair(meta.CACert, caKey); err != nil {
+		return nil, nil, tls.Certificate{}, fmt.Errorf("load CA: %w", err)
+	}
+	if auditKey, err = crypto.SubKey(dbek, "audit"); err != nil {
+		return nil, nil, tls.Certificate{}, fmt.Errorf("derive audit key: %w", err)
+	}
+	return dbek, auditKey, ca, nil
+}
+
 // Delete removes a secret. Its stub stops working.
 func (a App) Delete(ctx context.Context, name string) error {
 	if name == "" {
@@ -362,23 +382,11 @@ func (a App) Serve(ctx context.Context, listen string) error {
 	} else {
 		slog.Info("Memory locked")
 	}
-	meta, dbek, err := a.unlock(ctx)
-	if err != nil {
-		return fmt.Errorf("unlock database: %w", err)
-	}
-	caKey, err := crypto.Open(dbek, meta.CAKey, aadCAKey)
-	if err != nil {
-		return fmt.Errorf("decrypt CA key: %w", err)
-	}
-	ca, err := tls.X509KeyPair(meta.CACert, caKey)
-	if err != nil {
-		return fmt.Errorf("load CA: %w", err)
-	}
-	auditKey, err := crypto.SubKey(dbek, "audit")
-	if err != nil {
-		return fmt.Errorf("derive audit key: %w", err)
-	}
-	p := &proxy.Proxy{Store: a.Store, DBEK: dbek, AuditKey: auditKey, CA: ca, Ask: prompt.Ask, Providers: a.Providers}
+	// The database stays locked until the first connection, so nothing is asked at startup. The unlock is
+	// asked in dialogs: by then nobody is watching the terminal serve was started from, if it had one.
+	a.Ask = func(label string, _ bool) ([]byte, error) { return prompt.Password(strings.TrimSuffix(label, ": ")) }
+	a.Notify = prompt.Notice
+	p := &proxy.Proxy{Store: a.Store, Unlock: a.keys, Ask: prompt.Ask, Providers: a.Providers}
 	slog.Info("Clavis "+a.Version+" listening", "addr", listen)
 	server := &http.Server{Addr: listen, Handler: p.Handler()}
 	if err := server.ListenAndServe(); err != nil {
@@ -535,23 +543,31 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 			}
 		}
 		// The unlock policy is fixed at enrolment: the secret differs with and without the PIN.
+		var pin []byte
 		if device.PIN {
 			choice, err := a.choose("Unlock with", []string{"PIN + touch", "Touch only"})
 			if err != nil {
 				return store.Slot{}, err
 			}
 			slot.PIN = choice == 0
+			// A key with a PIN may want it to make the credential, whatever the policy.
+			if pin, err = a.Ask("PIN for "+slot.Label+": ", true); err != nil {
+				return store.Slot{}, fmt.Errorf("read PIN: %w", err)
+			}
+			defer clear(pin)
 		} else {
 			say("%s has no PIN: touch only will unlock it", slot.Label)
 		}
-		say("%s: touch your security key; enter your PIN first if it asks", slot.Label)
-		if slot.Credential, err = fido2.Enroll(ctx, device.Path); err != nil {
+		dismiss := a.notice(slot.Label + ": touch your security key")
+		slot.Credential, err = fido2.Enroll(ctx, device.Path, pin)
+		dismiss()
+		if err != nil {
 			return store.Slot{}, fmt.Errorf("enroll key: %w", err)
 		}
 		if slot.Salt, err = crypto.RandomBytes(fido2.SaltSize); err != nil {
 			return store.Slot{}, fmt.Errorf("generate salt: %w", err)
 		}
-		if kek, err = a.wrappingKey(ctx, slot); err != nil {
+		if kek, err = a.wrappingKey(ctx, slot, pin); err != nil {
 			return store.Slot{}, err
 		}
 	default:
@@ -581,7 +597,7 @@ func (a App) newPassphrase() ([]byte, error) {
 }
 
 // wrappingKey rebuilds the key that wraps the DBEK of a slot, asking the user or the key.
-func (a App) wrappingKey(ctx context.Context, slot store.Slot) ([]byte, error) {
+func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte) ([]byte, error) {
 	switch slot.Backend {
 	case store.BackendPassphrase:
 		passphrase, err := a.Ask("Passphrase: ", true)
@@ -596,12 +612,17 @@ func (a App) wrappingKey(ctx context.Context, slot store.Slot) ([]byte, error) {
 			say("%s: %v", slot.Label, err)
 			return nil, err
 		}
-		if slot.PIN {
-			say("%s: enter your PIN, then touch your security key", slot.Label)
-		} else {
-			say("%s: touch your security key", slot.Label)
+		if !slot.PIN {
+			pin = nil
+		} else if pin == nil {
+			if pin, err = a.Ask("PIN for "+slot.Label+": ", true); err != nil {
+				return nil, fmt.Errorf("read PIN: %w", err)
+			}
+			defer clear(pin)
 		}
-		secret, err := fido2.HMACSecret(ctx, device, slot.Credential, slot.Salt, slot.PIN)
+		dismiss := a.notice(slot.Label + ": touch your security key")
+		secret, err := fido2.HMACSecret(ctx, device, slot.Credential, slot.Salt, pin)
+		dismiss()
 		if err != nil {
 			return nil, fmt.Errorf("ask key: %w", err)
 		}
@@ -652,7 +673,7 @@ func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []
 			if slot.Backend != backend {
 				continue
 			}
-			kek, err := a.wrappingKey(ctx, slot)
+			kek, err := a.wrappingKey(ctx, slot, nil)
 			if err != nil {
 				failures = append(failures, fmt.Errorf("slot %d (%s): %w", slot.ID, slot.Label, err))
 				continue
@@ -672,6 +693,15 @@ func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []
 // say prints a line for the user on stderr, so stdout stays what a command outputs.
 func say(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, format+"\n", args...)
+}
+
+// notice shows text until the returned function is called: on stderr, or through Notify when set.
+func (a App) notice(text string) func() {
+	if a.Notify == nil {
+		say("%s", text)
+		return func() {}
+	}
+	return a.Notify(text)
 }
 
 // readTTY reads one line from the terminal, so stdin stays free for a piped secret. A hidden line is not shown.
