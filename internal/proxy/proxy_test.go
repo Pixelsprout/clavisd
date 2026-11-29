@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -320,5 +321,36 @@ func TestAClientThatGivesUpCancelsItsDialog(t *testing.T) {
 	}
 	if got := f.bound.received(); len(got) != 0 {
 		t.Fatalf("forwarded for a client that left: %q", got)
+	}
+}
+
+func TestBufferBodyMakesKnownLengthBodiesReplayable(t *testing.T) {
+	p := &Proxy{}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.github.com/", strings.NewReader("0123456789"))
+	release, err := p.bufferBody(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := req.GetBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _ := io.ReadAll(req.Body)
+	second, _ := io.ReadAll(again)
+	if string(first) != "0123456789" || string(second) != "0123456789" || p.buffered.Load() != 10 {
+		t.Fatalf("body %q, replay %q, %d bytes held", first, second, p.buffered.Load())
+	}
+	release()
+	if p.buffered.Load() != 0 {
+		t.Fatalf("%d bytes held after release", p.buffered.Load())
+	}
+	// Chunked bodies, oversize bodies, and bodies past the budget stream as they are.
+	p.buffered.Store(maxBufferedTotal - 5)
+	for _, length := range []int64{-1, maxBufferedBody + 1, 10} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.github.com/", strings.NewReader("0123456789"))
+		req.ContentLength = length
+		if _, err := p.bufferBody(req); err != nil || req.GetBody != nil || p.buffered.Load() != maxBufferedTotal-5 {
+			t.Fatalf("length %d: replayable %v, %d bytes held, %v", length, req.GetBody != nil, p.buffered.Load(), err)
+		}
 	}
 }

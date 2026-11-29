@@ -14,6 +14,7 @@ import (
 	"net/http/httputil"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/reznik99/clavisd/internal/crypto"
@@ -33,8 +34,15 @@ var (
 	errClientGone = errors.New("client gave up")
 )
 
-// maxBufferedBody is the largest request body kept in memory, the Anthropic API's own limit. Larger bodies stream.
-const maxBufferedBody = 32 << 20
+const (
+	// maxBufferedBody is the largest request body kept in memory, the Anthropic API's own limit. Larger
+	// bodies and bodies of unknown length stream.
+	maxBufferedBody = 32 << 20
+
+	// maxBufferedTotal bounds the bodies in memory at once. Past it a body streams, so a flood of large
+	// requests from the sandbox cannot exhaust the daemon.
+	maxBufferedTotal = 128 << 20
+)
 
 // Proxy is the state of the daemon. Set the exported fields, then call Handler once.
 type Proxy struct {
@@ -46,6 +54,7 @@ type Proxy struct {
 	CA           tls.Certificate             // signs the certificates that clients see
 	certificates map[string]*tls.Certificate // the certificate of each host clients connected to, signed by the CA
 	grants       sync.Map                    // secrets approved until restart, by name
+	buffered     atomic.Int64                // bytes of request bodies in memory, within maxBufferedTotal
 	dialogMu     sync.Mutex                  // one dialog at a time
 	refreshMu    sync.Mutex                  // one token refresh at a time
 	certsMu      sync.Mutex                  // guards signed
@@ -138,59 +147,65 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, forward http.Handl
 		_, _ = w.Write(answer)
 		return
 	}
-	if err := p.handleRequest(r); err != nil {
+	release, err := p.handleRequest(r)
+	defer release()
+	if err != nil {
 		blocked(w, r, err)
 		return
 	}
 	forward.ServeHTTP(w, r)
 }
 
-// handleRequest swaps the stubs in req for their secrets.
-func (p *Proxy) handleRequest(req *http.Request) error {
+// handleRequest swaps the stubs in req for their secrets. The returned function frees what the request holds
+// in memory, once it is forwarded.
+func (p *Proxy) handleRequest(req *http.Request) (release func(), err error) {
+	release = func() {}
 	host := store.HostOf(req.URL)
 	logger := slog.With("method", req.Method, "host", host)
 
-	stubs := findStubs(req)
-	if len(stubs) == 0 {
-		return nil
-	}
-	// Read before the wait: the server notices a client that hangs up only once the body is consumed, and
-	// a body in memory can be resent if the upstream connection drops.
-	if err := bufferBody(req); err != nil {
-		return fmt.Errorf("read request body: %w", err)
-	}
-
-	var approved []store.Secret
-	for _, stub := range stubs {
+	// The secrets the request may use: known stubs, bound to the host.
+	var secrets []store.Secret
+	for _, stub := range findStubs(req) {
 		sec, err := p.Store.GetSecretByStub(req.Context(), stub)
 		if errors.Is(err, store.ErrNotFound) {
 			logger.Warn("Unknown stub, left unfilled")
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("load secret: %w", err)
+			return release, fmt.Errorf("load secret: %w", err)
 		}
 		// A stub is worthless to any other host, so the request goes out unfilled.
 		if req.URL.Scheme != "https" || !slices.Contains(sec.Hosts, host) {
 			logger.Warn("Stub sent to unbound host, left unfilled", "secret", sec.Name)
 			continue
 		}
+		secrets = append(secrets, sec)
+	}
+	if len(secrets) == 0 {
+		return release, nil
+	}
+
+	// Read before the wait: the server notices a client that hangs up only once the body is consumed, and
+	// a body in memory can be resent if the upstream connection drops.
+	if release, err = p.bufferBody(req); err != nil {
+		return release, fmt.Errorf("read request body: %w", err)
+	}
+	for _, sec := range secrets {
 		decision := p.approve(req, sec)
 		if err := p.auditDecision(req, sec.Name, decision); err != nil {
-			return fmt.Errorf("approve secret %s: %w", sec.Name, err)
+			return release, fmt.Errorf("approve secret %s: %w", sec.Name, err)
 		}
-		approved = append(approved, sec)
 	}
 
 	// Nothing is decrypted or filled before every approval, so no dialog or audit entry can show a secret.
-	for _, sec := range approved {
+	for _, sec := range secrets {
 		value, err := p.getSecretValue(req.Context(), sec)
 		if err != nil {
-			return fmt.Errorf("fill stub: %w", err)
+			return release, fmt.Errorf("fill stub: %w", err)
 		}
 		fillStub(req, sec, value)
 	}
-	return nil
+	return release, nil
 }
 
 // getSecretValue returns what goes in place of a stub: the value of a static secret, or the access token of a login.
@@ -266,28 +281,26 @@ func (p *Proxy) unlocked(ctx context.Context) error {
 	return nil
 }
 
-// bufferBody reads the body into memory and makes it replayable, unless it is too big. See handleRequest.
-func bufferBody(req *http.Request) error {
-	if req.Body == nil || req.Body == http.NoBody || req.ContentLength > maxBufferedBody {
-		return nil
+// bufferBody reads a body of known length into memory and makes it replayable, while the budget allows;
+// otherwise the body streams. The returned function gives the memory back to the budget.
+func (p *Proxy) bufferBody(req *http.Request) (release func(), err error) {
+	release = func() {}
+	contentLength := req.ContentLength
+	if req.Body == nil || req.Body == http.NoBody || contentLength < 0 || contentLength > maxBufferedBody {
+		return release, nil
 	}
-	var buf bytes.Buffer
-	if req.ContentLength > 0 {
-		buf.Grow(int(req.ContentLength) + 1) //nolint:gosec // at most maxBufferedBody
+	if p.buffered.Add(contentLength) > maxBufferedTotal {
+		p.buffered.Add(-contentLength)
+		return release, nil
 	}
-	if _, err := buf.ReadFrom(io.LimitReader(req.Body, maxBufferedBody+1)); err != nil {
-		return err
+	release = func() { p.buffered.Add(-contentLength) }
+	body := make([]byte, contentLength)
+	if _, err := io.ReadFull(req.Body, body); err != nil {
+		return release, err
 	}
-	if buf.Len() > maxBufferedBody {
-		// A chunked body, too big to keep: what was read is put back in front of the rest.
-		req.Body = io.NopCloser(io.MultiReader(&buf, req.Body))
-		return nil
-	}
-	body := buf.Bytes()
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-	req.ContentLength, req.TransferEncoding = int64(len(body)), nil
-	return nil
+	return release, nil
 }
 
 // connListener is the inner server's listener: a channel instead of a port, fed by connect. It never closes.
