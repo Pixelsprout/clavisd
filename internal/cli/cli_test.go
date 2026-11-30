@@ -784,7 +784,7 @@ func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 	if err != nil || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || string(slots[0].Credential) != "cred-1" || !slots[0].PIN {
 		t.Fatalf("unlock: %+v, %v", slots, err)
 	}
-	if len(asked) != 1 || asked[0] != "PIN for test key" {
+	if len(asked) != 1 || asked[0] != "Enter the PIN for test key to unlock the Clavis database" {
 		t.Fatalf("unlock asked %q", asked)
 	}
 	fakeFIDO2(t, "key-B")
@@ -833,7 +833,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	}
 	app.Interactive = false
 	pinOnly := func(_ context.Context, label string, _ bool) ([]byte, error) {
-		if !strings.HasPrefix(label, "PIN for") {
+		if !strings.HasPrefix(label, "Enter the PIN for ") {
 			t.Fatalf("asked %q with a key plugged in", label)
 		}
 		return []byte("1234"), nil
@@ -895,7 +895,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	app.Err = &diagnostics
 	var readError error
 	app.ReadLine = func(_ context.Context, label string, _ bool) ([]byte, error) {
-		if label != "Passphrase" || !strings.HasSuffix(diagnostics.String(), "find security key: no security key plugged in\n") {
+		if label != "Enter your passphrase to unlock the Clavis database" || !strings.HasSuffix(diagnostics.String(), "find security key: no security key plugged in\n") {
 			t.Fatalf("prompted %q without explaining the missing key: %s", label, diagnostics.String())
 		}
 		return []byte(recovery[1]), readError

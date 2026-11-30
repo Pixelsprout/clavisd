@@ -89,7 +89,7 @@ func TestCommandsReadFromTerminal(t *testing.T) {
 			replies: [][2]string{
 				{"Secret name", "example"},
 				{"Hosts it may be sent to, comma-separated", "api.example"},
-				{"Passphrase", "terminal-test-passphrase"},
+				{"Enter your passphrase to unlock the Clavis database", "terminal-test-passphrase"},
 				{"Secret", "terminal-test-secret"},
 			},
 			want: "clavis_stub_example_",
@@ -100,7 +100,7 @@ func TestCommandsReadFromTerminal(t *testing.T) {
 		},
 		{
 			command: "secret import --name piped --hosts api.example",
-			replies: [][2]string{{"Passphrase", "terminal-test-passphrase"}},
+			replies: [][2]string{{"Enter your passphrase to unlock the Clavis database", "terminal-test-passphrase"}},
 			stdin:   strings.NewReader("terminal-test-piped-secret\n"),
 			want:    "clavis_stub_piped_",
 		},
@@ -112,7 +112,7 @@ func TestCommandsReadFromTerminal(t *testing.T) {
 		},
 		{
 			command: "secret import --name cancelled --hosts api.example",
-			replies: [][2]string{{"Passphrase", "\x03"}},
+			replies: [][2]string{{"Enter your passphrase to unlock the Clavis database", "\x03"}},
 			want:    "user aborted",
 			wantErr: true,
 		},

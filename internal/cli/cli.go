@@ -524,7 +524,8 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		} else {
 			a.say("%s has no PIN: touch only will unlock it", slot.Label)
 		}
-		dismiss := a.notice(slot.Label + ": touch your security key")
+		touchPrompt := slot.Label + ": touch your security key"
+		dismiss := a.notice(touchPrompt)
 		slot.Credential, err = fido2.Enroll(ctx, device.Path, pin)
 		dismiss()
 		if err != nil {
@@ -533,7 +534,7 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		if slot.Salt, err = crypto.RandomBytes(fido2.SaltSize); err != nil {
 			return store.Slot{}, fmt.Errorf("generate salt: %w", err)
 		}
-		if kek, err = a.wrappingKey(ctx, slot, pin); err != nil {
+		if kek, err = a.wrappingKey(ctx, slot, pin, touchPrompt); err != nil {
 			return store.Slot{}, err
 		}
 	default:
@@ -563,10 +564,10 @@ func (a App) newPassphrase(ctx context.Context) ([]byte, error) {
 }
 
 // wrappingKey rebuilds the key that wraps the DBEK of a slot, asking the user or the key.
-func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte) ([]byte, error) {
+func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte, touchPrompt string) ([]byte, error) {
 	switch slot.Backend {
 	case store.BackendPassphrase:
-		passphrase, err := a.ReadLine(ctx, "Passphrase", true)
+		passphrase, err := a.ReadLine(ctx, "Enter your passphrase to unlock the Clavis database", true)
 		if err != nil {
 			return nil, fmt.Errorf("read passphrase: %w", err)
 		}
@@ -579,12 +580,12 @@ func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte) ([]by
 		if !slot.PIN {
 			pin = nil
 		} else if pin == nil {
-			if pin, err = a.ReadLine(ctx, "PIN for "+slot.Label, true); err != nil {
+			if pin, err = a.ReadLine(ctx, "Enter the PIN for "+slot.Label+" to unlock the Clavis database", true); err != nil {
 				return nil, fmt.Errorf("read PIN: %w", err)
 			}
 			defer clear(pin)
 		}
-		dismiss := a.notice(slot.Label + ": touch your security key")
+		dismiss := a.notice(touchPrompt)
 		secret, err := fido2.HMACSecret(ctx, device, slot.Credential, slot.Salt, pin)
 		dismiss()
 		if err != nil {
@@ -630,7 +631,7 @@ func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []
 			if failure != nil {
 				a.say("%v", failure)
 			}
-			kek, err := a.wrappingKey(ctx, slot, nil)
+			kek, err := a.wrappingKey(ctx, slot, nil, "Touch "+slot.Label+" to unlock the Clavis database")
 			if err != nil {
 				failure = fmt.Errorf("slot %d (%s): %w", slot.ID, slot.Label, err)
 				continue
