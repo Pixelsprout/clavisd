@@ -43,6 +43,7 @@ const (
 // Proxy is the state of the daemon. Set the exported fields, then call Handler once.
 type Proxy struct {
 	Store     *store.Store              // secrets and the audit log
+	LockAfter time.Duration             // time from each successful unlock
 	Transport *http.Transport           // sends requests upstream; nil means direct connections with the system roots
 	Providers map[string]oauth.Provider // where to refresh each login, by secret name
 	grants    sync.Map                  // secrets approved until restart, by name
@@ -257,7 +258,17 @@ func (p *Proxy) unlocked(ctx context.Context) error {
 	if p.Store.Vault() != nil {
 		return nil
 	}
-	return p.Unlock(context.WithoutCancel(ctx))
+	if err := p.Unlock(context.WithoutCancel(ctx)); err != nil {
+		return err
+	}
+	if p.LockAfter > 0 {
+		time.AfterFunc(p.LockAfter, func() {
+			p.Store.SetVault(nil)
+			dismiss := prompt.Notice("Clavis database locked")
+			time.AfterFunc(10*time.Second, dismiss)
+		})
+	}
+	return nil
 }
 
 // bufferBody reads a body of known length into memory and makes it replayable, while the budget allows;

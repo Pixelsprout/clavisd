@@ -390,7 +390,7 @@ func (a App) CA(ctx context.Context) error {
 }
 
 // Serve unlocks the database and runs the proxy until it fails.
-func (a App) Serve(ctx context.Context, listen string) error {
+func (a App) Serve(ctx context.Context, listen string, lockAfter time.Duration) error {
 	// Locked before the passphrase is typed, so neither it nor the DBEK can be swapped to disk.
 	if err := harden.LockMemory(); err != nil {
 		slog.Debug("Memory not locked", "reason", err)
@@ -401,9 +401,12 @@ func (a App) Serve(ctx context.Context, listen string) error {
 	a.ReadLine = func(_ context.Context, label string, _ bool) ([]byte, error) {
 		return prompt.Password(label)
 	}
+	if lockAfter < 0 {
+		return errors.New("--lock-after must be zero or positive")
+	}
 	a.Notify = prompt.Notice
 	a.Err = slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn).Writer()
-	p := &proxy.Proxy{Store: a.Store, Unlock: a.unlock, Approve: prompt.Approve, Providers: a.Providers}
+	p := &proxy.Proxy{Store: a.Store, LockAfter: lockAfter, Unlock: a.unlock, Approve: prompt.Approve, Providers: a.Providers}
 	slog.Info("Clavis "+a.Version+" listening", "addr", listen)
 	server := &http.Server{Addr: listen, Handler: p.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	if err := server.ListenAndServe(); err != nil {

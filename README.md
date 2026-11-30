@@ -54,7 +54,7 @@ flowchart LR
   query string. It is replaced only when the request is HTTPS and goes to a
   host the secret is bound to. Anywhere else the stub goes out as is.
 - **Prompt.** A native dialog shows the secret, method, host and path with
-  three answers: Deny, Allow once, Allow until restart. zenity on Linux,
+  three answers: Deny, Allow once, Allow for this session. zenity on Linux,
   AppleScript on macOS.
 - **OAuth.** `clavisd login` logs in to a Claude subscription, ChatGPT
   subscription, or remote MCP server on the host. It prints client setup
@@ -173,6 +173,10 @@ dialogs, trying the slots in order: security keys first, with a PIN prompt if th
 a touch notification, then the passphrase. A key that is not plugged in is skipped. The dialogs appear
 whether `serve` runs as a service or from a terminal.
 
+With `clavisd serve --lock-after 5m`, each successful unlock starts a five-minute countdown.
+When it expires, Clavis locks the database and shows a desktop notification. The next HTTPS CONNECT prompts to unlock.
+Requests on an already-open tunnel can receive a locked error until then. The default is `0` (off).
+
 - Linux: copy [contrib/clavisd.service](contrib/clavisd.service) to `~/.config/systemd/user/`, then
   `systemctl --user enable --now clavisd`.
 - macOS: copy [contrib/com.clavis.clavisd.plist](contrib/com.clavis.clavisd.plist) to
@@ -204,7 +208,7 @@ TIME (UTC)           SECRET  DECISION       METHOD  URL
 ```
 init            create the database                 [--backend passphrase|fido2]
 login           log in to an agent or remote MCP    [--name NAME] [--url URL] [--scope SCOPES]
-serve           run the proxy                       [--listen ADDR]
+serve           run the proxy                       [--listen ADDR] [--lock-after DURATION]
 secret import   store a secret, print its stub      [--name NAME] [--hosts HOST[,HOST...]]
 secret list     show secret metadata
 secret delete   remove a secret                     [--name NAME]

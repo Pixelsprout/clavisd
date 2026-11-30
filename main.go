@@ -81,9 +81,13 @@ func command(app cli.App) *ucli.Command {
 						Value: "127.0.0.1:8177",
 						Usage: "Proxy listen address",
 					},
+					&ucli.DurationFlag{
+						Name:  "lock-after",
+						Usage: "Lock this long after each successful unlock (e.g. 5m, 0 disables)",
+					},
 				},
 				Action: execute(&app, func(ctx context.Context, cmd *ucli.Command) error {
-					return app.Serve(ctx, cmd.String("listen"))
+					return app.Serve(ctx, cmd.String("listen"), cmd.Duration("lock-after"))
 				}),
 			},
 			{

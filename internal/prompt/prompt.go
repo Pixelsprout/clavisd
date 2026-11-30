@@ -12,9 +12,9 @@ const (
 	AllowSession Decision = "allow-session" // every request until the daemon restarts
 	Timeout      Decision = "timeout"       // nobody answered the dialog
 
-	labelDeny    = "Deny"                // button for Deny
-	labelOnce    = "Allow once"          // button for AllowOnce
-	labelSession = "Allow until restart" // button for AllowSession
+	labelDeny    = "Deny"                   // button for Deny
+	labelOnce    = "Allow once"             // button for AllowOnce
+	labelSession = "Allow for this session" // button for AllowSession
 
 	timeoutSeconds = "60" // the dialog closes itself after this time, which gives Timeout
 )
