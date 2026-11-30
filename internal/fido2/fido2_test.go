@@ -42,7 +42,7 @@ while [ $# -gt 1 ]; do case "$1" in -i) exec 3<"$2";; esac; shift; done
 read hash <&3; read rp <&3; read cred <&3; read salt <&3
 case "$all" in *pin=true*) printf 'Enter PIN for %s: ' "$device" >&2; read pin; [ ${#pin} -ge 4 ] || { echo "fido2-assert: PIN required" >&2; exit 1; } ;; esac
 echo "$hash"; echo "$rp"; echo YXV0aGRhdGE=; echo c2ln
-case "$all" in *" -h "*) printf '%s' "$salt$cred" | sha256sum | cut -c1-64 | xxd -r -p | base64 -w0; echo ;; esac
+case "$all" in *" -h "*) printf '%s' "$salt$cred" | openssl dgst -sha256 -binary | base64 ;; esac
 `)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }

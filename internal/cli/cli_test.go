@@ -751,7 +751,7 @@ func fakeFIDO2(t *testing.T, key string) {
 	write("fido2-assert", "#!/bin/sh\nall=\"$*\"\n"+fromFile+"read h <&3; read r <&3; read c <&3; read s <&3\n"+
 		"case \"$all\" in *pin=true*) read pin; [ -n \"$pin\" ] || { echo 'PIN required' >&2; exit 1; } ;; esac\n"+
 		"echo $h; echo $r; echo YXV0aA==; echo c2ln\n"+
-		"printf '%s' \"$s$c"+key+"\" | sha256sum | cut -c1-64 | xxd -r -p | base64 -w0; echo\n")
+		"printf '%s' \"$s$c"+key+"\" | openssl dgst -sha256 -binary | base64\n")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
