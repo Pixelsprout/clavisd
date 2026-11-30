@@ -56,9 +56,9 @@ flowchart LR
 - **Prompt.** A native dialog shows the secret, method, host and path with
   three answers: Deny, Allow once, Allow until restart. zenity on Linux,
   AppleScript on macOS.
-- **OAuth.** `clavisd login` runs the PKCE flow for a Claude or ChatGPT
-  subscription on the host and writes the tool's own login file with stubs in
-  place of the tokens. The proxy refreshes the login itself.
+- **OAuth.** `clavisd login` logs in to a Claude subscription, ChatGPT
+  subscription, or remote MCP server on the host. It prints client setup
+  instructions that use stubs. The proxy refreshes tokens when the service permits it.
 
 ## Works with
 
@@ -66,6 +66,8 @@ flowchart LR
   query string: `gh`, `curl`, package registries, webhooks, your own scripts.
 - Claude Code and Codex, through their own login files. Claude Code keeps its
   claude.ai features, Codex keeps its plan.
+- Remote MCP servers with automatic OAuth registration, through Claude Code,
+  Codex, or OpenCode. See [Remote MCP login](#remote-mcp-login).
 - Not yet the AWS CLI. SigV4 signs each request with the secret key, so a stub
   swap is not enough. Re-signing in the proxy is on the roadmap.
 
@@ -95,36 +97,33 @@ export GH_TOKEN=clavis_stub_github_…           # the stub that import printed
 Run `claude`, `codex` or `gh` as usual. The first request brings up a dialog on
 the host.
 
-## Remote MCP login
+## OAuth login
+
+### Agent login
+
+Run the command for your agent on the host:
+
+```sh
+clavisd login --name anthropic    # Claude Code
+clavisd login --name openai       # Codex
+```
+
+Without `--url`, login selects an agent provider.
+Omit `--name` to choose the provider interactively.
+After browser approval, run the printed setup command inside the VM.
+It writes the agent's login file with stubs in place of real tokens.
+
+### Remote MCP login
 
 Run MCP login on the host:
 
 ```sh
 clavisd login --name linear --url https://mcp.linear.app/mcp
+clavisd login --name notion --url https://mcp.notion.com/mcp
 ```
 
-Clavis uses the official Go MCP SDK to discover OAuth settings and register a public client named Clavis.
-Open the printed URL in your browser.
-Approve access to the service.
-The browser redirects to Clavis at `http://localhost:8178/callback`.
-Clavis receives the code automatically and shows a confirmation page.
-Return to the terminal for the client configuration.
-
-OpenAI agent login also receives callbacks automatically at `http://localhost:1455/auth/callback`.
-Anthropic agent login receives callbacks at `http://localhost:8178/callback`.
-Run the browser on the same host as Clavis.
-The callback server listens only on the loopback interface and closes after login.
-Login waits up to five minutes for a callback or pasted response.
-The terminal accepts pasted input while the callback server is running.
-If the browser cannot reach Clavis, copy its complete callback URL into the existing prompt.
-If the callback port is busy, the same prompt remains available.
-No flag or second login attempt is required.
-
-You can paste a code, `code#state`, or the complete callback URL.
-For MCP login, paste the complete callback URL to preserve the state and issuer fields.
-Clavis closes the listener and stops the paste prompt when either input completes login.
-
-Clavis prints a Claude Code command, Codex TOML, and OpenCode v2 JSON.
+Clavis discovers OAuth settings and registers a public client named Clavis.
+After browser approval, Clavis prints a Claude Code command, Codex TOML, and OpenCode v2 JSON.
 Add the configuration for your client inside the VM.
 Each configuration contains only the stub.
 The client must trust the Clavis CA and use the Clavis HTTPS proxy.
@@ -142,9 +141,30 @@ If authorization is revoked or an unrefreshable token expires, run login again.
 Repeated OAuth login preserves the stub.
 If the name already belongs to an imported static secret, choose another name, such as `linear-mcp`.
 
-No SQLite migration is required.
-Tokens and SDK refresh settings share the existing encrypted `secrets.sealed` value.
-Existing Anthropic and OpenAI login commands stay the same.
+### Browser callbacks
+
+Agent and MCP logins use the same browser flow.
+
+1. Open the printed URL in a browser on the same host as Clavis.
+2. Approve access to the service.
+3. Wait for Clavis to show its confirmation page.
+4. Return to the terminal for the client setup instructions.
+
+| Login | Callback URL |
+| --- | --- |
+| Anthropic or remote MCP | `http://localhost:8178/callback` |
+| OpenAI | `http://localhost:1455/auth/callback` |
+
+The callback server listens only on the loopback interface.
+Login waits up to five minutes for a callback or pasted response.
+The terminal accepts pasted input while the callback server is running.
+If the browser cannot reach Clavis, paste the complete callback URL into the existing prompt.
+If the callback port is busy, use the same prompt.
+No flag or second login attempt is required.
+
+Agent login also accepts a code or `code#state`.
+For MCP login, paste the complete callback URL to preserve the state and issuer fields.
+Clavis closes the listener and stops the paste prompt when either input completes login.
 
 ## Run at login
 
@@ -196,7 +216,15 @@ audit verify    check the audit log chain
 ca show         print the CA certificate
 ```
 
-A flag in brackets is asked for when it is missing and a terminal is attached.
+Each command accepts only its listed flags.
+Run `clavisd --help` to list command groups.
+Run `clavisd secret --help` to list the commands in a group.
+Run `clavisd secret import --help` for its flags and defaults.
+
+With a terminal attached, Clavis prompts for missing names, hosts, backends, or slot IDs.
+Use the arrow keys to select a menu option. Press Enter to confirm.
+Other flags use defaults: `--listen` is `127.0.0.1:8177`, `--limit` is `50`, and `--generate` is off.
+For login, `--url` selects MCP login and `--scope` requires `--url`.
 
 ## Security
 

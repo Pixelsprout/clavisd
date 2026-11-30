@@ -3,41 +3,227 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"os"
 	"runtime/debug"
 	"strings"
+
+	ucli "github.com/urfave/cli/v3"
 
 	"github.com/reznik99/clavisd/internal/cli"
 	"github.com/reznik99/clavisd/internal/harden"
 	"github.com/reznik99/clavisd/internal/store"
 )
 
-// usage is printed when the command line is wrong.
-const usage = `usage: clavisd <command> [flags]
-
-  init            create the database                 [--backend passphrase|fido2]
-  login           log in to an agent or remote MCP    [--name NAME] [--url URL] [--scope SCOPES]
-  serve           run the proxy                       [--listen ADDR]
-  secret import   store a secret, print its stub      [--name NAME] [--hosts HOST[,HOST...]]
-  secret list     show secret metadata
-  secret delete   remove a secret                     [--name NAME]
-  slot enroll     add a way to unlock                 [--backend passphrase|fido2] [--generate]
-  slot list       show the ways to unlock
-  slot revoke     remove a way to unlock              [--id ID]
-  audit list      print the newest audit log entries  [--limit N]
-  audit verify    check the audit log chain, print the entries that fail
-  ca show         print the CA certificate that clients must trust
-
-A flag in brackets is asked for when it is missing and a terminal is attached.`
-
 // version is set by the Makefile from git describe. A go install build has no Makefile, but carries the
 // module version it was asked for.
 var version = "dev"
 
-// main prints the error of run and sets the exit code.
+func command(app cli.App) *ucli.Command {
+	root := &ucli.Command{
+		Name:           "clavisd",
+		Usage:          "Keep credentials on the host and give sandboxed tools stubs",
+		Description:    "With a terminal attached, Clavis prompts for missing names, hosts, backends, and slot IDs.\nOther flags use the defaults shown in each command's help.",
+		Version:        app.Version,
+		Writer:         app.Out,
+		ErrWriter:      app.Err,
+		ExitErrHandler: func(context.Context, *ucli.Command, error) {}, // main reports errors once
+		Commands: []*ucli.Command{
+			{
+				Name:  "init",
+				Usage: "Create the database",
+				Flags: []ucli.Flag{
+					&ucli.StringFlag{
+						Name:  "backend",
+						Usage: "passphrase or fido2; prompts if omitted",
+					},
+				},
+				Action: execute(&app, func(ctx context.Context, cmd *ucli.Command) error {
+					return app.Init(ctx, cmd.String("backend"))
+				}),
+			},
+			{
+				Name:  "login",
+				Usage: "Log in to an agent or remote MCP server",
+				Flags: []ucli.Flag{
+					&ucli.StringFlag{
+						Name:  "name",
+						Usage: "Agent provider (anthropic or openai) or MCP connection name; prompts if omitted",
+					},
+					&ucli.StringFlag{
+						Name:  "url",
+						Usage: "Remote MCP URL; omit for an agent provider",
+					},
+					&ucli.StringFlag{
+						Name:  "scope",
+						Usage: "MCP OAuth scopes, separated by spaces; defaults to server metadata; requires --url",
+					},
+				},
+				Before: func(ctx context.Context, cmd *ucli.Command) (context.Context, error) {
+					if cmd.String("scope") != "" && cmd.String("url") == "" {
+						return ctx, errors.New("--scope requires --url")
+					}
+					return ctx, nil
+				},
+				Action: execute(&app, func(ctx context.Context, cmd *ucli.Command) error {
+					if address := cmd.String("url"); address != "" {
+						return app.LoginMCP(ctx, cmd.String("name"), address, cmd.String("scope"))
+					}
+					return app.Login(ctx, cmd.String("name"))
+				}),
+			},
+			{
+				Name:  "serve",
+				Usage: "Run the proxy",
+				Flags: []ucli.Flag{
+					&ucli.StringFlag{
+						Name:  "listen",
+						Value: "127.0.0.1:8177",
+						Usage: "Proxy listen address",
+					},
+				},
+				Action: execute(&app, func(ctx context.Context, cmd *ucli.Command) error {
+					return app.Serve(ctx, cmd.String("listen"))
+				}),
+			},
+			{
+				Name:  "secret",
+				Usage: "Import, list, or delete secrets",
+				Commands: []*ucli.Command{
+					{
+						Name:  "import",
+						Usage: "Store a secret and print its stub",
+						Flags: []ucli.Flag{
+							&ucli.StringFlag{
+								Name:  "name",
+								Usage: "Secret name; prompts if omitted",
+							},
+							&ucli.StringFlag{
+								Name:  "hosts",
+								Usage: "Comma-separated exact hosts the secret may be sent to; prompts if omitted",
+							},
+						},
+						Action: execute(&app, func(ctx context.Context, cmd *ucli.Command) error {
+							return app.Import(ctx, cmd.String("name"), cmd.String("hosts"))
+						}),
+					},
+					{
+						Name:  "list",
+						Usage: "Show secret metadata",
+						Action: execute(&app, func(ctx context.Context, _ *ucli.Command) error {
+							return app.ListSecrets(ctx)
+						}),
+					},
+					{
+						Name:  "delete",
+						Usage: "Remove a secret",
+						Flags: []ucli.Flag{
+							&ucli.StringFlag{
+								Name:  "name",
+								Usage: "Secret name; prompts if omitted",
+							},
+						},
+						Action: execute(&app, func(ctx context.Context, cmd *ucli.Command) error {
+							return app.Delete(ctx, cmd.String("name"))
+						}),
+					},
+				},
+			},
+			{
+				Name:  "slot",
+				Usage: "Enroll, list, or revoke ways to unlock the database",
+				Commands: []*ucli.Command{
+					{
+						Name:  "enroll",
+						Usage: "Add a way to unlock",
+						Flags: []ucli.Flag{
+							&ucli.StringFlag{
+								Name:  "backend",
+								Usage: "passphrase or fido2; prompts if omitted",
+							},
+							&ucli.BoolFlag{
+								Name:  "generate",
+								Usage: "Generate a recovery passphrase and print it once",
+							},
+						},
+						Action: execute(&app, func(ctx context.Context, cmd *ucli.Command) error {
+							return app.Enroll(ctx, cmd.String("backend"), cmd.Bool("generate"))
+						}),
+					},
+					{
+						Name:  "list",
+						Usage: "Show the ways to unlock",
+						Action: execute(&app, func(ctx context.Context, _ *ucli.Command) error {
+							return app.Slots(ctx)
+						}),
+					},
+					{
+						Name:  "revoke",
+						Usage: "Remove a way to unlock",
+						Flags: []ucli.Flag{
+							&ucli.Int64Flag{
+								Name:  "id",
+								Usage: "Slot ID from slot list; prompts if omitted",
+							},
+						},
+						Action: execute(&app, func(ctx context.Context, cmd *ucli.Command) error {
+							return app.Revoke(ctx, cmd.Int64("id"))
+						}),
+					},
+				},
+			},
+			{
+				Name:  "audit",
+				Usage: "Read or verify the audit log",
+				Commands: []*ucli.Command{
+					{
+						Name:  "list",
+						Usage: "Print the newest audit log entries",
+						Flags: []ucli.Flag{
+							&ucli.IntFlag{
+								Name:  "limit",
+								Value: 50,
+								Usage: "Number of audit entries to print",
+							},
+						},
+						Action: execute(&app, func(ctx context.Context, cmd *ucli.Command) error {
+							return app.ListAudit(ctx, cmd.Int("limit"))
+						}),
+					},
+					{
+						Name:  "verify",
+						Usage: "Check the audit log chain and print entries that fail",
+						Action: execute(&app, func(ctx context.Context, _ *ucli.Command) error {
+							return app.VerifyAudit(ctx)
+						}),
+					},
+				},
+			},
+			{
+				Name:  "ca",
+				Usage: "Show the proxy's CA certificate",
+				Commands: []*ucli.Command{
+					{
+						Name:  "show",
+						Usage: "Print the CA certificate that clients must trust",
+						Action: execute(&app, func(ctx context.Context, _ *ucli.Command) error {
+							return app.CA(ctx)
+						}),
+					},
+				},
+			},
+		},
+	}
+	// Return parse errors to main instead of printing an error and then returning it again.
+	_ = root.Walk(func(cmd *ucli.Command) error {
+		cmd.OnUsageError = func(_ context.Context, _ *ucli.Command, err error, _ bool) error {
+			return fmt.Errorf("parse flags: %w", err)
+		}
+		return nil
+	})
+	return root
+}
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "clavisd:", err)
@@ -45,104 +231,36 @@ func main() {
 	}
 }
 
-// run parses the command line and runs one command.
-func run(args []string) (err error) {
-	if len(args) == 0 {
-		return fmt.Errorf("no command\n%s", usage)
-	}
-	if args[0] == "--help" || args[0] == "-h" {
-		_, err := fmt.Fprintln(os.Stdout, usage)
-		return err
-	}
-	command, rest := args[0], args[1:]
-	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
-		command += " " + rest[0]
-		rest = rest[1:]
-	}
+func run(args []string) error {
 	app, err := cli.Default()
 	if err != nil {
 		return fmt.Errorf("set up: %w", err)
-	}
-	ctx := context.Background()
-	flags := flag.NewFlagSet("clavisd "+command, flag.ContinueOnError)
-	flags.SetOutput(io.Discard) // main reports errors once; help is printed below
-	var action func() error
-	switch command {
-	case "init":
-		backend := flags.String("backend", "", "what wraps the DBEK: passphrase or fido2")
-		action = func() error { return app.Init(ctx, *backend) }
-	case "login":
-		name := flags.String("name", "", "agent provider or MCP connection name")
-		address := flags.String("url", "", "remote MCP URL; omit for an agent provider")
-		scope := flags.String("scope", "", "MCP OAuth scopes, separated by spaces; default from server metadata")
-		action = func() error {
-			if *address != "" {
-				return app.LoginMCP(ctx, *name, *address, *scope)
-			}
-			if *scope != "" {
-				return errors.New("--scope requires --url")
-			}
-			return app.Login(ctx, *name)
-		}
-	case "serve":
-		listen := flags.String("listen", "127.0.0.1:8177", "proxy listen address")
-		action = func() error { return app.Serve(ctx, *listen) }
-	case "secret import":
-		name := flags.String("name", "", "secret name")
-		hosts := flags.String("hosts", "", "comma-separated exact hosts the secret may be sent to")
-		action = func() error { return app.Import(ctx, *name, *hosts) }
-	case "secret list":
-		action = func() error { return app.ListSecrets(ctx) }
-	case "secret delete":
-		name := flags.String("name", "", "secret name")
-		action = func() error { return app.Delete(ctx, *name) }
-	case "slot enroll":
-		backend := flags.String("backend", "", "what wraps the DBEK: passphrase or fido2")
-		generate := flags.Bool("generate", false, "make the recovery passphrase and print it once")
-		action = func() error { return app.Enroll(ctx, *backend, *generate) }
-	case "slot list":
-		action = func() error { return app.Slots(ctx) }
-	case "slot revoke":
-		id := flags.Int64("id", 0, "slot id, as slot list shows it")
-		action = func() error { return app.Revoke(ctx, *id) }
-	case "audit list":
-		limit := flags.Int("limit", 50, "number of audit log entries to print")
-		action = func() error { return app.ListAudit(ctx, *limit) }
-	case "audit verify":
-		action = func() error { return app.VerifyAudit(ctx) }
-	case "ca show":
-		action = func() error { return app.CA(ctx) }
-	default:
-		return fmt.Errorf("unknown command %q\n%s", command, usage)
-	}
-	if err := flags.Parse(rest); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			flags.SetOutput(os.Stdout)
-			flags.Usage()
-			return nil
-		}
-		return fmt.Errorf("%s: %w", command, err)
-	}
-	if flags.NArg() != 0 {
-		return fmt.Errorf("%s: unexpected arguments: %s", command, strings.Join(flags.Args(), " "))
-	}
-	// Before opening the database or reading any key material.
-	if err := harden.Process(); err != nil {
-		return fmt.Errorf("harden process: %w", err)
 	}
 	app.Version = version
 	if info, ok := debug.ReadBuildInfo(); version == "dev" && ok && info.Main.Version != "(devel)" {
 		app.Version = info.Main.Version
 	}
-	// init creates the database. Every other command needs it open.
-	if command != "init" {
-		if app.Store, err = store.Open(app.DBPath); err != nil {
-			return fmt.Errorf("open database: %w", err)
+	return command(app).Run(context.Background(), append([]string{"clavisd"}, args...))
+}
+
+// Only command actions open the database. Help and parse errors never reach this wrapper.
+func execute(app *cli.App, action ucli.ActionFunc) ucli.ActionFunc {
+	return func(ctx context.Context, cmd *ucli.Command) (err error) {
+		if cmd.Args().Present() {
+			return fmt.Errorf("%s: unexpected arguments: %s", cmd.Name, strings.Join(cmd.Args().Slice(), " "))
 		}
-		defer func() { err = errors.Join(err, app.Store.Close()) }()
+		if err := harden.Process(); err != nil {
+			return fmt.Errorf("harden process: %w", err)
+		}
+		if cmd.Name != "init" {
+			if app.Store, err = store.Open(app.DBPath); err != nil {
+				return fmt.Errorf("open database: %w", err)
+			}
+			defer func() { err = errors.Join(err, app.Store.Close()) }()
+		}
+		if err := action(ctx, cmd); err != nil {
+			return fmt.Errorf("%s: %w", strings.Join(cmd.Path()[1:], " "), err)
+		}
+		return nil
 	}
-	if err := action(); err != nil {
-		return fmt.Errorf("%s: %w", command, err)
-	}
-	return nil
 }

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -14,11 +15,15 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/creack/pty"
 
 	"github.com/reznik99/clavisd/internal/crypto"
 	"github.com/reznik99/clavisd/internal/oauth"
@@ -30,6 +35,7 @@ func TestSecretLifecycle(t *testing.T) {
 	passphrase := "correct horse"
 	var out bytes.Buffer
 	app := App{
+		Err:        io.Discard,
 		DBPath:     filepath.Join(t.TempDir(), "clavis.db"),
 		ReadLine:   func(context.Context, string, bool) ([]byte, error) { return []byte(passphrase), nil },
 		ReadSecret: func() ([]byte, error) { return []byte("token\n"), nil },
@@ -73,8 +79,8 @@ func TestSecretLifecycle(t *testing.T) {
 
 func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 	ctx := t.Context()
-	var out bytes.Buffer
-	printedLoginURL := captureLoginURL(t)
+	var out, diagnostics bytes.Buffer
+	printedLoginURL := captureLoginURL(t, &diagnostics)
 
 	// The provider records the token request and answers with real tokens.
 	var request map[string]string
@@ -98,6 +104,7 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 
 	var loginURL *url.URL
 	app := App{
+		Err:       &diagnostics,
 		DBPath:    filepath.Join(t.TempDir(), "clavis.db"),
 		Providers: map[string]oauth.Provider{"acme": acme},
 		Out:       &out,
@@ -151,7 +158,7 @@ func TestLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
 }
 
 func TestMCPNameUsesConfiguredProviders(t *testing.T) {
-	app := App{Providers: map[string]oauth.Provider{"custom": {}}}
+	app := App{Err: io.Discard, Providers: map[string]oauth.Provider{"custom": {}}}
 	if err := app.LoginMCP(t.Context(), "custom", "https://mcp.example", ""); err == nil || !strings.Contains(err.Error(), "reserved for agent login") {
 		t.Fatalf("configured provider name was not reserved: %v", err)
 	}
@@ -164,8 +171,8 @@ func TestMCPLoginStoresConfigurationAndRejectsInvalidCallbacks(t *testing.T) {
 }
 
 func testMCPLogin(t *testing.T, input string) {
-	var out bytes.Buffer
-	printedLoginURL := captureLoginURL(t)
+	var out, diagnostics bytes.Buffer
+	printedLoginURL := captureLoginURL(t, &diagnostics)
 	var authorization *url.URL
 	callbackCase := "valid"
 	exchanges := 0
@@ -274,6 +281,7 @@ func testMCPLogin(t *testing.T, input string) {
 		}
 	}
 	app := App{
+		Err:    &diagnostics,
 		DBPath: filepath.Join(t.TempDir(), "clavis.db"), Out: &out, MCPClient: client, Providers: oauth.Providers,
 		ReadLine: func(ctx context.Context, _ string, hidden bool) ([]byte, error) {
 			if !hidden {
@@ -349,7 +357,6 @@ func testMCPLogin(t *testing.T, input string) {
 		"duplicate-state", "duplicate-code", "duplicate-iss", "duplicate-error",
 	} {
 		t.Run(invalid, func(t *testing.T) {
-			out.Reset()
 			ctx, cancel = context.WithCancel(t.Context())
 			defer cancel()
 			callbackCase = invalid
@@ -361,11 +368,10 @@ func testMCPLogin(t *testing.T, input string) {
 			}
 		})
 	}
-	out.Reset()
 	ctx, cancel = context.WithCancel(t.Context())
 	defer cancel()
 	callbackCase = "exchange-error"
-	if err := app.LoginMCP(ctx, "example", "https://mcp.example/mcp", "read"); err == nil || strings.Contains(err.Error(), "real-mcp-") {
+	if err := app.LoginMCP(ctx, "example", "https://mcp.example/mcp", "read"); err == nil || !strings.HasPrefix(err.Error(), "log in: ") || strings.Contains(err.Error(), "real-mcp-") {
 		t.Fatalf("token error was not safely reported: %v", err)
 	}
 	if err := app.LoginMCP(ctx, "anthropic", "https://mcp.example/mcp", ""); err == nil {
@@ -400,8 +406,8 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 	for name, configured := range oauth.Providers {
 		for _, mode := range []string{"callback", "url", "code", "code-state"} {
 			t.Run(name+"/"+mode, func(t *testing.T) {
-				var out bytes.Buffer
-				printedLoginURL := captureLoginURL(t)
+				var out, diagnostics bytes.Buffer
+				printedLoginURL := captureLoginURL(t, &diagnostics)
 				var authorization *url.URL
 				idToken := "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"test-account"}}`)) + ".real-signature"
 				provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -460,6 +466,7 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 					}
 				}
 				app := App{
+					Err:    &diagnostics,
 					DBPath: filepath.Join(t.TempDir(), "clavis.db"), Out: &out,
 					Providers: map[string]oauth.Provider{name: agent},
 					ReadLine: func(ctx context.Context, _ string, hidden bool) ([]byte, error) {
@@ -520,7 +527,7 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 
 func TestLoginCallbackRejectsUnrelatedRequests(t *testing.T) {
 	redirect := unusedCallbackURL(t) + "/callback"
-	app := App{ReadLine: func(ctx context.Context, _ string, _ bool) ([]byte, error) {
+	app := App{Err: io.Discard, ReadLine: func(ctx context.Context, _ string, _ bool) ([]byte, error) {
 		valid := redirect + "?code=browser-code&state=expected"
 		for _, request := range []struct {
 			method, address, host string
@@ -554,50 +561,67 @@ func TestLoginCallbackRejectsUnrelatedRequests(t *testing.T) {
 }
 
 func TestLoginCallbackStopsBothInputs(t *testing.T) {
+	if redirect := os.Getenv("CLAVIS_TEST_CALLBACK"); redirect != "" {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		app := App{
+			Err:      os.Stderr,
+			ReadLine: readLine,
+		}
+		query, err := app.readLoginCallback(ctx, "https://auth.example/authorize?state=expected", redirect)
+		if err != nil || query.Get("code") != "the-code" {
+			t.Fatalf("callback = %v, %v", query, err)
+		}
+		return
+	}
 	for _, input := range []string{"callback", "paste"} {
 		t.Run(input, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			redirect := unusedCallbackURL(t) + "/callback"
-			reading, stopped := make(chan struct{}), make(chan struct{})
-			paste := make(chan []byte, 1)
-			app := App{Out: io.Discard, ReadLine: func(ctx context.Context, _ string, _ bool) ([]byte, error) {
-				close(reading)
-				defer close(stopped)
-				select {
-				case answer := <-paste:
-					return answer, nil
-				case <-ctx.Done():
-					return nil, ctx.Err()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLoginCallbackStopsBothInputs$")
+			cmd.Env = append(os.Environ(), "CLAVIS_TEST_CALLBACK="+redirect)
+			terminal, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 30, Cols: 120})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				cancel()
+				if cmd.ProcessState == nil {
+					_ = cmd.Wait()
 				}
-			}}
-			done := make(chan error, 1)
-			go func() {
-				query, err := app.readLoginCallback(ctx, "https://auth.example/authorize?state=expected", redirect)
-				if err == nil && query.Get("code") != "the-code" {
-					err = fmt.Errorf("received wrong code: %v", query)
+				if err := terminal.Close(); err != nil {
+					t.Error(err)
 				}
-				done <- err
-			}()
-			select {
-			case <-reading:
-			case <-ctx.Done():
-				t.Fatal("paste input did not start")
+			})
+			reader := bufio.NewReader(terminal)
+			var output strings.Builder
+			for !strings.HasSuffix(output.String(), "Paste the code or complete callback URL from the browser") {
+				b, err := reader.ReadByte()
+				if err != nil {
+					t.Fatalf("waiting for paste prompt: %v\n%s", err, output.String())
+				}
+				_ = output.WriteByte(b)
 			}
 			if input == "callback" {
+				if _, err := io.WriteString(terminal, "unfinished paste"); err != nil {
+					t.Fatal(err)
+				}
 				if status, _ := visitCallback(t, http.MethodGet, redirect+"?code=the-code&state=expected", ""); status != http.StatusOK {
 					t.Fatal("callback failed while paste input was waiting")
 				}
 			} else {
-				paste <- []byte("the-code#expected")
+				if _, err := io.WriteString(terminal, "the-code#expected\r"); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if err := <-done; err != nil {
+			rest, err := io.ReadAll(reader)
+			if err != nil && !errors.Is(err, syscall.EIO) { // Linux returns EIO when the terminal child exits.
 				t.Fatal(err)
 			}
-			select {
-			case <-stopped:
-			default:
-				t.Fatal("login left the paste reader running")
+			_, _ = output.Write(rest)
+			if err := cmd.Wait(); err != nil {
+				t.Fatalf("%v\n%s", err, output.String())
 			}
 			assertCallbackClosed(t, redirect)
 		})
@@ -610,7 +634,7 @@ func TestLoginCallbackCancellationAndBusyPort(t *testing.T) {
 			redirect := unusedCallbackURL(t) + "/callback"
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 			defer cancel()
-			app := App{ReadLine: func(ctx context.Context, label string, hidden bool) ([]byte, error) {
+			app := App{Err: io.Discard, ReadLine: func(ctx context.Context, label string, hidden bool) ([]byte, error) {
 				if !timeout {
 					cancel()
 				}
@@ -637,7 +661,7 @@ func TestLoginCallbackCancellationAndBusyPort(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	app := App{ReadLine: func(context.Context, string, bool) ([]byte, error) { return []byte("pasted-code#expected"), nil }}
+	app := App{Err: io.Discard, ReadLine: func(context.Context, string, bool) ([]byte, error) { return []byte("pasted-code#expected"), nil }}
 	query, err := app.readLoginCallback(t.Context(), "https://auth.example/authorize?state=expected", "http://"+listener.Addr().String()+"/callback")
 	if err != nil || query.Get("code") != "pasted-code" {
 		t.Fatalf("busy port fallback = %v, %v", query, err)
@@ -668,6 +692,7 @@ func TestListAuditAndVerifyAudit(t *testing.T) {
 	ctx := t.Context()
 	var out bytes.Buffer
 	app := App{
+		Err:      io.Discard,
 		DBPath:   filepath.Join(t.TempDir(), "clavis.db"),
 		ReadLine: func(context.Context, string, bool) ([]byte, error) { return []byte("correct horse"), nil },
 		Out:      &out,
@@ -746,7 +771,7 @@ func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 	ctx := t.Context()
 	fakeFIDO2(t, "key-A")
 	q := &answers{queue: []string{"1", "", "1", "1234"}} // the one key, keep the name, PIN and touch, the PIN
-	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), ReadLine: q.readLine, Out: &bytes.Buffer{}, Interactive: true}
+	app := App{Err: io.Discard, DBPath: filepath.Join(t.TempDir(), "clavis.db"), ReadLine: q.readLine, Select: q.selectOption, Out: &bytes.Buffer{}, Interactive: true}
 	if err := app.Init(ctx, "fido2"); err != nil {
 		t.Fatal(err)
 	}
@@ -781,86 +806,9 @@ func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 }
 
 func TestInitRejectsAnUnknownBackend(t *testing.T) {
-	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db")}
+	app := App{Err: io.Discard, DBPath: filepath.Join(t.TempDir(), "clavis.db")}
 	if err := app.Init(t.Context(), "tpm"); err == nil || !strings.Contains(err.Error(), "unknown backend") {
 		t.Fatalf("Init(tpm): %v", err)
-	}
-}
-
-// answers scripts the terminal: each ReadLine returns the next answer, and records every label.
-type answers struct {
-	queue  []string
-	labels []string
-}
-
-func (q *answers) readLine(_ context.Context, label string, _ bool) ([]byte, error) {
-	q.labels = append(q.labels, label)
-	if len(q.queue) == 0 {
-		return nil, errors.New("asked more than scripted")
-	}
-	next := q.queue[0]
-	q.queue = q.queue[1:]
-	return []byte(next), nil
-}
-
-func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
-	ctx := t.Context()
-	fakeFIDO2(t, "key-A")
-	// init with no backend picks fido2 from the menu; two keys listed, the second is chosen.
-	q := &answers{queue: []string{"2", "2", ""}}
-	app := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), ReadLine: q.readLine, Out: &bytes.Buffer{}, Interactive: true}
-	twoKeys(t)
-	if err := app.Init(ctx, ""); err != nil {
-		t.Fatal(err)
-	}
-	if len(q.labels) != 3 || !strings.Contains(q.labels[0], "1) a passphrase") || !strings.Contains(q.labels[1], "2) Nitrokey 3  vendor=0x20a0, product=0x42b2  /dev/nopin10") ||
-		!strings.Contains(q.labels[2], "Name for this key") {
-		t.Fatalf("menus shown: %q", q.labels)
-	}
-	st, err := store.Open(app.DBPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := st.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	app.Store = st
-	slots, err := st.Slots(ctx)
-	if err != nil || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || slots[0].Label != "Nitrokey 3" || slots[0].PIN {
-		t.Fatalf("slots = %+v, %v", slots, err)
-	}
-
-	// import with nothing on the command line asks for name and hosts.
-	q.queue = []string{"github", "api.github.com, uploads.github.com"}
-	app.ReadSecret = func() ([]byte, error) { return []byte("token"), nil }
-	if err := app.Import(ctx, "", ""); err != nil {
-		t.Fatal(err)
-	}
-	secrets, err := st.ListSecrets(ctx)
-	if err != nil || len(secrets) != 1 || secrets[0].Name != "github" || len(secrets[0].Hosts) != 2 {
-		t.Fatalf("imported %+v, %v", secrets, err)
-	}
-
-	// Without a terminal a missing flag is an error, not a hang.
-	app.Interactive = false
-	if err := app.Import(ctx, "", "api.github.com"); err == nil || !strings.Contains(err.Error(), "missing --name") {
-		t.Fatalf("non-interactive import: %v", err)
-	}
-	fresh := App{DBPath: filepath.Join(t.TempDir(), "clavis.db"), ReadLine: q.readLine, Out: &bytes.Buffer{}}
-	if err := fresh.Init(ctx, ""); err == nil || !strings.Contains(err.Error(), "no terminal") {
-		t.Fatalf("non-interactive init: %v", err)
-	}
-}
-
-// twoKeys makes the fake fido2-token list a second key, so the menu has something to choose.
-func twoKeys(t *testing.T) {
-	t.Helper()
-	dir, _, _ := strings.Cut(os.Getenv("PATH"), string(os.PathListSeparator))
-	script := "#!/bin/sh\ncase \"$1\" in -I) case \"$2\" in *nopin*) echo 'options: rk, up, noclientPin';; *) echo 'options: rk, up, clientPin';; esac; exit 0;; esac\necho '/dev/hidraw9: vendor=0x1050, product=0x0407 (test key)'\necho '/dev/nopin10: vendor=0x20a0, product=0x42b2 (Nitrokey 3)'\n"
-	if err := os.WriteFile(filepath.Join(dir, "fido2-token"), []byte(script), 0o700); err != nil { //nolint:gosec // test tool
-		t.Fatal(err)
 	}
 }
 
@@ -869,6 +817,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	passphrase := "correct horse"
 	var out bytes.Buffer
 	app := App{
+		Err:      io.Discard,
 		DBPath:   filepath.Join(t.TempDir(), "clavis.db"),
 		ReadLine: func(context.Context, string, bool) ([]byte, error) { return []byte(passphrase), nil },
 		Out:      &out,
@@ -890,7 +839,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	// A key is enrolled with the passphrase as proof; from then on the key opens the database alone.
 	fakeFIDO2(t, "key-A")
 	q0 := &answers{queue: []string{passphrase, "1", "", "1", "1234"}} // passphrase as proof, the one key, keep the name, PIN and touch, the PIN
-	app.ReadLine, app.Interactive = q0.readLine, true
+	app.ReadLine, app.Select, app.Interactive = q0.readLine, q0.selectOption, true
 	if err := app.Enroll(ctx, "fido2", false); err != nil {
 		t.Fatal(err)
 	}
@@ -926,15 +875,15 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := &answers{queue: []string{"1"}}
-	app.ReadLine, app.Interactive = q.readLine, true
-	if err := app.Delete(ctx, ""); err != nil || !strings.Contains(q.labels[0], "1) github  api.github.com") {
+	app.ReadLine, app.Select, app.Interactive = q.readLine, q.selectOption, true
+	if err := app.Delete(ctx, ""); err != nil || !strings.Contains(q.labels[0], "github  api.github.com") {
 		t.Fatalf("delete menu: %q, %v", q.labels, err)
 	}
 	if secrets, _ := st.ListSecrets(ctx); len(secrets) != 0 {
 		t.Fatalf("delete left %+v", secrets)
 	}
 	q.queue = []string{"1"}
-	if err := app.Revoke(ctx, 0); err == nil || !strings.Contains(q.labels[1], "1) 2  fido2") {
+	if err := app.Revoke(ctx, 0); err == nil || !strings.Contains(q.labels[1], "2  fido2") {
 		t.Fatalf("revoke menu: %q, %v", q.labels, err)
 	}
 	app.Interactive = false
@@ -949,10 +898,29 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 	if recovery == nil {
 		t.Fatalf("no recovery passphrase printed:\n%s", out.String())
 	}
-	t.Setenv("PATH", t.TempDir()) // no fido2 tools: the key slot fails and the passphrase is asked
-	app.ReadLine = func(context.Context, string, bool) ([]byte, error) { return []byte(recovery[1]), nil }
-	if _, dbek, err := app.unlock(ctx); err != nil || len(dbek) != crypto.KeySize {
-		t.Fatalf("unlock with the recovery passphrase: %v", err)
+	tools := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tools, "fido2-token"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", tools) // tools installed, but no key plugged in
+	var diagnostics bytes.Buffer
+	app.Err = &diagnostics
+	var readError error
+	app.ReadLine = func(_ context.Context, label string, _ bool) ([]byte, error) {
+		if label != "Passphrase" || !strings.HasSuffix(diagnostics.String(), "find security key: no security key plugged in\n") {
+			t.Fatalf("prompted %q without explaining the missing key: %s", label, diagnostics.String())
+		}
+		return []byte(recovery[1]), readError
+	}
+	if err := app.Import(ctx, "recovered", "api.example"); err != nil {
+		t.Fatalf("import with the recovery passphrase: %v", err)
+	}
+	readError = errors.New("terminal unavailable")
+	if err := app.Import(ctx, "rejected", "api.example"); !errors.Is(err, readError) || strings.Contains(err.Error(), "no security key") {
+		t.Fatalf("failed unlock must retain its cause without repeating the missing key: %v", err)
+	}
+	if strings.Count(diagnostics.String(), "no security key plugged in") != 2 || strings.Contains(diagnostics.String(), readError.Error()) {
+		t.Fatalf("slot failures must be reported once per attempt: %s", diagnostics.String())
 	}
 	out.Reset()
 	if err := app.Slots(ctx); err != nil || !strings.Contains(out.String(), "fido2") || !strings.Contains(out.String(), "passphrase") {
@@ -969,29 +937,12 @@ func waitForLoginCancellation(ctx context.Context, _ string, _ bool) ([]byte, er
 	return nil, ctx.Err()
 }
 
-// captureLoginURL reads the latest authorization URL printed to the terminal.
-// These tests do not run in parallel.
-func captureLoginURL(t *testing.T) func() string {
+// captureLoginURL reads the latest authorization URL printed by the app.
+func captureLoginURL(t *testing.T, output *bytes.Buffer) func() string {
 	t.Helper()
-	output, err := os.CreateTemp(t.TempDir(), "login-output")
-	if err != nil {
-		t.Fatal(err)
-	}
-	previous := os.Stderr
-	os.Stderr = output
-	t.Cleanup(func() {
-		os.Stderr = previous
-		if err := output.Close(); err != nil {
-			t.Error(err)
-		}
-	})
 	return func() string {
 		t.Helper()
-		data, err := os.ReadFile(output.Name())
-		if err != nil {
-			t.Fatal(err)
-		}
-		links := regexp.MustCompile(`https://\S+`).FindAllString(string(data), -1)
+		links := regexp.MustCompile(`https://\S+`).FindAllString(output.String(), -1)
 		if len(links) == 0 {
 			t.Fatal("login did not print an authorization URL")
 		}

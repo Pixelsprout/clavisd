@@ -2,7 +2,6 @@
 package cli
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -21,7 +20,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -50,11 +48,13 @@ type App struct {
 	Store       *store.Store                                                           // open database; every command except Init needs it
 	Providers   map[string]oauth.Provider                                              // OAuth providers of the login command, by name
 	MCPClient   *http.Client                                                           // optional HTTP client for MCP login
-	ReadLine    func(ctx context.Context, label string, isHidden bool) ([]byte, error) // asks on the terminal; a hidden answer is not shown
+	ReadLine    func(ctx context.Context, label string, isHidden bool) ([]byte, error) // reads a response; a hidden answer is not shown
+	Select      func(ctx context.Context, label string, options []string) (int, error) // selects an option by index
 	ReadSecret  func() ([]byte, error)                                                 // reads the secret to import
 	Out         io.Writer                                                              // where command output goes
+	Err         io.Writer                                                              // where progress and diagnostics go
 	Interactive bool                                                                   // a terminal is attached: missing flags are asked for
-	Notify      func(text string) func()                                               // shows guidance until the returned function is called; nil means stderr
+	Notify      func(text string) func()                                               // shows guidance until the returned function is called; nil uses Err
 }
 
 // Default wires the App to the terminal. CLAVIS_DB overrides the database path.
@@ -68,7 +68,13 @@ func Default() (App, error) {
 		path = filepath.Join(dir, "clavisd", "clavis.db")
 	}
 	return App{
-		DBPath: path, Providers: oauth.Providers, ReadLine: readTTY, ReadSecret: readSecret, Out: os.Stdout,
+		DBPath:      path,
+		Providers:   oauth.Providers,
+		ReadLine:    readLine,
+		Select:      selectOption,
+		ReadSecret:  readSecret,
+		Out:         os.Stdout,
+		Err:         os.Stderr,
 		Interactive: term.IsTerminal(int(os.Stdin.Fd())),
 	}, nil
 }
@@ -333,7 +339,7 @@ func (a App) LoginMCP(ctx context.Context, name, address, scope string) error {
 	}
 	login, err := oauth.AuthorizeMCP(ctx, client, address, scope, a.readMCPCallback)
 	if err != nil {
-		return err
+		return fmt.Errorf("log in: %w", err)
 	}
 	value, err := json.Marshal(login)
 	if err != nil {
@@ -343,8 +349,10 @@ func (a App) LoginMCP(ctx context.Context, name, address, scope string) error {
 	if err != nil {
 		return fmt.Errorf("store login: %w", err)
 	}
-	_, err = fmt.Fprintf(a.Out, "Logged in. Give the stub to the tool:\n\n%s\n", mcpSetup(name, address, stub))
-	return err
+	if _, err := fmt.Fprintf(a.Out, "Logged in. Give the stub to the tool:\n\n%s\n", mcpSetup(name, address, stub)); err != nil {
+		return fmt.Errorf("print setup: %w", err)
+	}
+	return nil
 }
 
 // keys unlocks the database and derives what the proxy needs from it.
@@ -419,6 +427,7 @@ func (a App) Serve(ctx context.Context, listen string) error {
 		return prompt.Password(label)
 	}
 	a.Notify = prompt.Notice
+	a.Err = slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn).Writer()
 	p := &proxy.Proxy{Store: a.Store, Unlock: a.keys, Approve: prompt.Approve, Providers: a.Providers}
 	slog.Info("Clavis "+a.Version+" listening", "addr", listen)
 	server := &http.Server{Addr: listen, Handler: p.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
@@ -467,55 +476,6 @@ func (a App) VerifyAudit(ctx context.Context) error {
 }
 
 // --- helpers ---
-
-// fill returns the flag's value, or asks for it when a terminal is attached. Without one, a missing flag
-// is an error, so a script fails instead of hanging on a prompt.
-func (a App) fill(ctx context.Context, value, flag, label string) (string, error) {
-	if value != "" {
-		return value, nil
-	}
-	if !a.Interactive {
-		return "", fmt.Errorf("missing --%s", flag)
-	}
-	answer, err := a.ReadLine(ctx, label, false)
-	if err != nil {
-		return "", fmt.Errorf("read %s: %w", flag, err)
-	}
-	if value = strings.TrimSpace(string(answer)); value == "" {
-		return "", fmt.Errorf("missing --%s", flag)
-	}
-	return value, nil
-}
-
-// choose asks the user to pick one of options by number, on the terminal. The first is the default.
-func (a App) choose(ctx context.Context, label string, options []string) (int, error) {
-	if !a.Interactive {
-		// A script gets the only option; with more it has to say which, so it is told how.
-		if len(options) == 1 {
-			return 0, nil
-		}
-		return 0, fmt.Errorf("%s: %d choices and no terminal to ask on", label, len(options))
-	}
-	var menu strings.Builder
-	menu.WriteString(label + "\n")
-	for i, option := range options {
-		fmt.Fprintf(&menu, "  %d) %s\n", i+1, option)
-	}
-	menu.WriteString("Choice [1]")
-	answer, err := a.ReadLine(ctx, menu.String(), false)
-	if err != nil {
-		return 0, fmt.Errorf("read choice: %w", err)
-	}
-	text := strings.TrimSpace(string(answer))
-	if text == "" {
-		return 0, nil
-	}
-	n, err := strconv.Atoi(text)
-	if err != nil || n < 1 || n > len(options) {
-		return 0, fmt.Errorf("choice %q is not between 1 and %d", text, len(options))
-	}
-	return n - 1, nil
-}
 
 // newSlot wraps dbek under a new factor of the given backend, asked from the user or enrolled on a key.
 // generate makes the passphrase instead of asking for it, and prints it once.
@@ -589,7 +549,7 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 			}
 			defer clear(pin)
 		} else {
-			say("%s has no PIN: touch only will unlock it", slot.Label)
+			a.say("%s has no PIN: touch only will unlock it", slot.Label)
 		}
 		dismiss := a.notice(slot.Label + ": touch your security key")
 		slot.Credential, err = fido2.Enroll(ctx, device.Path, pin)
@@ -664,24 +624,6 @@ func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte) ([]by
 	}
 }
 
-// printEntries prints audit entries as a table.
-func (a App) printEntries(entries []store.AuditEntry) error {
-	table := tabwriter.NewWriter(a.Out, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(table, "TIME (UTC)\tSECRET\tDECISION\tMETHOD\tURL"); err != nil {
-		return fmt.Errorf("print header: %w", err)
-	}
-	for _, e := range entries {
-		_, err := fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", e.At.Format(time.DateTime), e.Secret, e.Decision, e.Method, e.URL)
-		if err != nil {
-			return fmt.Errorf("print entry: %w", err)
-		}
-	}
-	if err := table.Flush(); err != nil {
-		return fmt.Errorf("print table: %w", err)
-	}
-	return nil
-}
-
 // unlock opens the database with any slot and returns the settings and the DBEK.
 func (a App) unlock(ctx context.Context) (store.Meta, []byte, error) {
 	slots, err := a.Store.Slots(ctx)
@@ -698,92 +640,33 @@ func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []
 	if err != nil {
 		return store.Meta{}, nil, fmt.Errorf("load meta: %w", err)
 	}
-	var failures []error
+	var failure error
 	for _, backend := range []store.Backend{store.BackendFIDO2, store.BackendPassphrase} {
 		for _, slot := range slots {
 			if slot.Backend != backend {
 				continue
 			}
+			if failure != nil {
+				a.say("%v", failure)
+			}
 			kek, err := a.wrappingKey(ctx, slot, nil)
 			if err != nil {
-				failures = append(failures, fmt.Errorf("slot %d (%s): %w", slot.ID, slot.Label, err))
+				failure = fmt.Errorf("slot %d (%s): %w", slot.ID, slot.Label, err)
 				continue
 			}
 			dbek, err := crypto.Open(kek, slot.WrappedDBEK, aadDBEK)
 			clear(kek)
 			if err != nil {
-				failures = append(failures, fmt.Errorf("slot %d (%s): wrong passphrase or key", slot.ID, slot.Label))
+				failure = fmt.Errorf("slot %d (%s): wrong passphrase or key: %w", slot.ID, slot.Label, err)
 				continue
 			}
 			return meta, dbek, nil
 		}
 	}
-	return store.Meta{}, nil, fmt.Errorf("unlock: %w", errors.Join(failures...))
-}
-
-// say prints a line for the user on stderr, so stdout stays what a command outputs.
-func say(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, format+"\n", args...)
-}
-
-// notice shows text until the returned function is called: on stderr, or through Notify when set.
-func (a App) notice(text string) func() {
-	if a.Notify == nil {
-		say("%s", text)
-		return func() {}
+	if failure == nil {
+		failure = errors.New("no slots available to unlock the database")
 	}
-	return a.Notify(text)
-}
-
-// readTTY reads one line from the terminal, so stdin stays free for a piped secret. A hidden line is not shown.
-func readTTY(ctx context.Context, label string, isHidden bool) (_ []byte, err error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open terminal: %w", err)
-	}
-	defer func() { err = errors.Join(err, tty.Close()) }()
-	if _, err := fmt.Fprint(tty, label+": "); err != nil {
-		return nil, fmt.Errorf("write prompt: %w", err)
-	}
-	if !isHidden {
-		// A deadline lets cancellation stop the read without leaving a terminal reader behind.
-		if err := tty.SetReadDeadline(time.Time{}); err != nil {
-			return nil, fmt.Errorf("prepare terminal input: %w", err)
-		}
-		stop := context.AfterFunc(ctx, func() { _ = tty.SetReadDeadline(time.Now()) })
-		defer stop()
-		line, err := bufio.NewReader(tty).ReadBytes('\n')
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if err != nil {
-			return nil, fmt.Errorf("read terminal: %w", err)
-		}
-		return line, nil
-	}
-	input, err := term.ReadPassword(int(tty.Fd()))
-	if err != nil {
-		return nil, fmt.Errorf("read terminal: %w", err)
-	}
-	if _, err := fmt.Fprintln(tty); err != nil {
-		return nil, fmt.Errorf("write newline: %w", err)
-	}
-	return input, nil
-}
-
-// readSecret reads from stdin, never from an argument: arguments show in ps and in shell history.
-func readSecret() ([]byte, error) {
-	if term.IsTerminal(int(os.Stdin.Fd())) {
-		return readTTY(context.Background(), "Secret", true)
-	}
-	value, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		return nil, fmt.Errorf("read stdin: %w", err)
-	}
-	return value, nil
+	return store.Meta{}, nil, failure
 }
 
 // readMCPCallback receives the browser response. The SDK also validates state and issuer.
@@ -820,7 +703,7 @@ func (a App) readLoginCallback(ctx context.Context, loginURL, redirectURL string
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		say("Callback port unavailable (%v). Paste the code or callback URL after approving login.", err)
+		a.say("Callback port unavailable (%v). Paste the code or callback URL after approving login.", err)
 	}
 	if listener != nil {
 		defer func() { _ = listener.Close() }()
@@ -839,11 +722,11 @@ func (a App) readLoginCallback(ctx context.Context, loginURL, redirectURL string
 		}()
 		go func() {
 			if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
-				say("Callback server stopped (%v). Paste the code or callback URL to continue.", err)
+				a.say("Callback server stopped (%v). Paste the code or callback URL to continue.", err)
 			}
 		}()
 	}
-	say("Open this page and approve the login:\n\n%s\n\nWaiting for the browser callback... You can also paste below.", loginURL)
+	a.say("Open this page and approve the login:\n\n%s\n\nWaiting for the browser callback... You can also paste below.", loginURL)
 	query, err := a.readLoginPaste(ctx, redirect, state)
 	select {
 	case query = <-authorizationResponse:
