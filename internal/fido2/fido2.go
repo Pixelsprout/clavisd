@@ -1,8 +1,8 @@
 // Package fido2 obtains key material from a FIDO2 security key through the fido2-cred and fido2-assert
 // tools of libfido2 (fido2-tools on Fedora, libfido2 on Homebrew). CTAP2's hmac-secret extension gives an
 // assertion a second output: HMAC-SHA-256 of a caller-chosen salt under a random key that the device
-// created with the credential and never exports. The tools do the USB traffic and the PIN prompt; this
-// package builds their input and parses their output. Any CTAP2 key works.
+// created with the credential and never exports. The tools do the USB traffic; this package supplies
+// the request fields and PIN, and parses their output. Any CTAP2 key works.
 package fido2
 
 import (
@@ -12,7 +12,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"slices"
@@ -59,7 +58,7 @@ func Enroll(ctx context.Context, device string, pin []byte) ([]byte, error) {
 		return nil, err
 	}
 	input := strings.Join([]string{b64Encode(hash), rpID, rpID, b64Encode(userID)}, "\n") + "\n"
-	lines, err := run(ctx, "fido2-cred", []string{"-M", "-h", "-i", inputFD, device}, input, pin, false)
+	lines, err := run(ctx, "fido2-cred", []string{"-M", "-h", "-i", inputFD, device}, input, pin)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +91,7 @@ func HMACSecret(ctx context.Context, device string, credentialID, salt, pin []by
 	}
 	input := strings.Join([]string{b64Encode(hash), rpID, b64Encode(credentialID), b64Encode(salt)}, "\n") + "\n"
 	args := []string{"-G", "-h", "-i", inputFD, "-t", "pin=" + strconv.FormatBool(pin != nil), device}
-	lines, err := run(ctx, "fido2-assert", args, input, pin, false)
+	lines, err := run(ctx, "fido2-assert", args, input, pin)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +124,7 @@ func DeviceWithCredential(ctx context.Context, credentialID []byte) (string, err
 			return "", err
 		}
 		input := strings.Join([]string{b64Encode(hash), rpID, b64Encode(credentialID)}, "\n") + "\n"
-		_, err = run(ctx, "fido2-assert", []string{"-G", "-i", inputFD, "-t", "up=false", device.Path}, input, nil, true)
+		_, err = run(ctx, "fido2-assert", []string{"-G", "-i", inputFD, "-t", "up=false", device.Path}, input, nil)
 		if err == nil || !strings.Contains(err.Error(), "NO_CREDENTIALS") {
 			return device.Path, nil
 		}
@@ -135,7 +134,7 @@ func DeviceWithCredential(ctx context.Context, credentialID []byte) (string, err
 
 // ListDevices parses fido2-token -L, one "<path>: vendor=..., product=... (name)" line per key.
 func ListDevices(ctx context.Context) ([]Device, error) {
-	lines, err := run(ctx, "fido2-token", []string{"-L"}, "", nil, false)
+	lines, err := run(ctx, "fido2-token", []string{"-L"}, "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +163,7 @@ func ListDevices(ctx context.Context) ([]Device, error) {
 // hasPIN reads the clientPin option from fido2-token -I. An option the key reports as unset is printed
 // with a "no" prefix, so "noclientPin" means no PIN and "clientPin" means one is set.
 func hasPIN(ctx context.Context, device string) (bool, error) {
-	lines, err := run(ctx, "fido2-token", []string{"-I", device}, "", nil, true)
+	lines, err := run(ctx, "fido2-token", []string{"-I", device}, "", nil)
 	if err != nil {
 		return false, err
 	}
@@ -184,9 +183,9 @@ func hasPIN(ctx context.Context, device string) (bool, error) {
 
 // run executes a tool and preserves its output fields, including empty lines. The input goes to the tool on
 // inputFD and the PIN on stdin. The tool gets a session of its own, so it has no terminal to ask on and
-// reads the PIN from stdin, as a daemon needs. Stderr is kept for the error and, unless quiet, echoed:
-// that is where a wrong PIN or a missing touch is reported.
-func run(ctx context.Context, tool string, args []string, input string, pin []byte, quiet bool) (_ []string, err error) {
+// reads the PIN from stdin, as a daemon needs. Stderr is captured to avoid displaying a second PIN prompt
+// and included in the error if the tool fails.
+func run(ctx context.Context, tool string, args []string, input string, pin []byte) (_ []string, err error) {
 	path, err := exec.LookPath(tool)
 	if err != nil {
 		return nil, fmt.Errorf("%s not found: install libfido2 (Homebrew) or fido2-tools (Linux)", tool)
@@ -206,9 +205,6 @@ func run(ctx context.Context, tool string, args []string, input string, pin []by
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if !quiet {
-		cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
-	}
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w: %s", tool, err, strings.TrimSpace(stderr.String()))

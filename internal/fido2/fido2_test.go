@@ -3,6 +3,7 @@ package fido2
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -39,7 +40,7 @@ all="$*"; eval "device=\${$#}"
 case "$device" in *other*) echo "fido2-assert: fido_dev_get_assert: FIDO_ERR_NO_CREDENTIALS" >&2; exit 1 ;; esac
 while [ $# -gt 1 ]; do case "$1" in -i) exec 3<"$2";; esac; shift; done
 read hash <&3; read rp <&3; read cred <&3; read salt <&3
-case "$all" in *pin=true*) read pin; [ ${#pin} -ge 4 ] || { echo "fido2-assert: PIN required" >&2; exit 1; } ;; esac
+case "$all" in *pin=true*) printf 'Enter PIN for %s: ' "$device" >&2; read pin; [ ${#pin} -ge 4 ] || { echo "fido2-assert: PIN required" >&2; exit 1; } ;; esac
 echo "$hash"; echo "$rp"; echo YXV0aGRhdGE=; echo c2ln
 case "$all" in *" -h "*) printf '%s' "$salt$cred" | sha256sum | cut -c1-64 | xxd -r -p | base64 -w0; echo ;; esac
 `)
@@ -56,6 +57,29 @@ func TestEnrollReturnsTheCredentialID(t *testing.T) {
 	id, err := Enroll(t.Context(), devices[0].Path, []byte("1234"))
 	if err != nil || string(id) != "cred-id-1" {
 		t.Fatalf("Enroll = %q, %v", id, err)
+	}
+}
+
+func TestToolPINPromptIsNotPrinted(t *testing.T) {
+	if pin := os.Getenv("CLAVIS_TEST_PIN"); pin != "" {
+		fakeTools(t, "/dev/hidraw9")
+		secret, err := HMACSecret(t.Context(), "/dev/hidraw9", []byte("cred-id-1"), bytes.Repeat([]byte{1}, SaltSize), []byte(pin))
+		if len(pin) < 4 {
+			if err == nil || !strings.Contains(err.Error(), "Enter PIN for /dev/hidraw9: fido2-assert: PIN required") {
+				t.Fatalf("want the original tool diagnostic: %v", err)
+			}
+		} else if err != nil || len(secret) != SaltSize {
+			t.Fatalf("supplied PIN was not accepted: %v", err)
+		}
+		return
+	}
+	for _, pin := range []string{"1234", "12"} {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestToolPINPromptIsNotPrinted$")
+		cmd.Env = append(os.Environ(), "CLAVIS_TEST_PIN="+pin)
+		output, err := cmd.CombinedOutput()
+		if err != nil || bytes.Contains(output, []byte("Enter PIN")) {
+			t.Fatalf("subprocess PIN prompt leaked to the terminal: %v\n%s", err, output)
+		}
 	}
 }
 

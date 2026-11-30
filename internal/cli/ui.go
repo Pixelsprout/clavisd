@@ -32,6 +32,7 @@ func (a App) fill(ctx context.Context, value, flag, label string) (string, error
 	if value = strings.TrimSpace(string(answer)); value == "" {
 		return "", fmt.Errorf("missing --%s", flag)
 	}
+	a.say("%s: %s", label, value)
 	return value, nil
 }
 
@@ -44,7 +45,12 @@ func (a App) choose(ctx context.Context, label string, options []string) (int, e
 		}
 		return 0, fmt.Errorf("%s: %d choices and no terminal to ask on", label, len(options))
 	}
-	return a.Select(ctx, label, options)
+	choice, err := a.Select(ctx, label, options)
+	if err != nil {
+		return 0, fmt.Errorf("read choice: %w", err)
+	}
+	a.say("%s: %s", label, options[choice])
+	return choice, nil
 }
 
 // printEntries prints audit entries as a table.
@@ -85,7 +91,7 @@ func readLine(ctx context.Context, label string, isHidden bool) ([]byte, error) 
 		Title(label).
 		Value(&answer)
 	if isHidden {
-		input.EchoMode(huh.EchoModeNone)
+		input.EchoMode(huh.EchoModePassword)
 	}
 	if err := runPrompt(ctx, input); err != nil {
 		return nil, err

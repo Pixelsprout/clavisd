@@ -44,10 +44,21 @@ func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
 	fakeFIDO2(t, "key-A")
 	// init with no backend picks fido2 from the menu; two keys listed, the second is chosen.
 	q := &answers{queue: []string{"2", "2", ""}}
-	app := App{Err: io.Discard, DBPath: filepath.Join(t.TempDir(), "clavis.db"), ReadLine: q.readLine, Select: q.selectOption, Out: &bytes.Buffer{}, Interactive: true}
+	var diagnostics bytes.Buffer
+	app := App{
+		Err:         &diagnostics,
+		DBPath:      filepath.Join(t.TempDir(), "clavis.db"),
+		ReadLine:    q.readLine,
+		Select:      q.selectOption,
+		Out:         &bytes.Buffer{},
+		Interactive: true,
+	}
 	twoKeys(t)
 	if err := app.Init(ctx, ""); err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(diagnostics.String(), "What wraps the DBEK?: a FIDO2 security key\n") || !strings.Contains(diagnostics.String(), "Which key?: Nitrokey 3") {
+		t.Fatalf("completed selections disappeared: %s", diagnostics.String())
 	}
 	if len(q.labels) != 3 || !strings.Contains(q.labels[0], "a passphrase") || !strings.Contains(q.labels[1], "Nitrokey 3  vendor=0x20a0, product=0x42b2  /dev/nopin10") ||
 		!strings.Contains(q.labels[2], "Name for this key") {
@@ -73,6 +84,9 @@ func TestMissingFlagsAreAskedForOnATerminal(t *testing.T) {
 	app.ReadSecret = func() ([]byte, error) { return []byte("token"), nil }
 	if err := app.Import(ctx, "", ""); err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(diagnostics.String(), "Secret name: github\n") || !strings.Contains(diagnostics.String(), "Hosts it may be sent to, comma-separated: api.github.com, uploads.github.com\n") {
+		t.Fatalf("completed text input disappeared: %s", diagnostics.String())
 	}
 	secrets, err := st.ListSecrets(ctx)
 	if err != nil || len(secrets) != 1 || secrets[0].Name != "github" || len(secrets[0].Hosts) != 2 {
