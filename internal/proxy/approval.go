@@ -54,7 +54,7 @@ func (p *Proxy) auditDecision(req *http.Request, secret string, decision prompt.
 	}
 	slog.Log(req.Context(), level, "Decision", "secret", secret, "method", req.Method, "host", store.HostOf(req.URL), "decision", decision)
 	// No audit entry, no secret.
-	err := p.Store.AppendAudit(req.Context(), p.AuditKey, store.AuditEntry{
+	err := p.Store.AppendAudit(req.Context(), store.AuditEntry{
 		At: time.Now().UTC(), Secret: secret, Method: req.Method, URL: req.URL.String(), Decision: string(decision),
 	})
 	if err != nil {

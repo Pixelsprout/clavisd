@@ -2,7 +2,6 @@ package crypto
 
 import (
 	"bytes"
-	"crypto/tls"
 	"crypto/x509"
 	"slices"
 	"testing"
@@ -28,7 +27,7 @@ func TestIssuedCertificateIsTrustedThroughTheCA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ca, err := tls.X509KeyPair(certPEM, keyPEM)
+	ca, err := ParseCA(certPEM, keyPEM)
 	if err != nil {
 		t.Fatal(err)
 	}

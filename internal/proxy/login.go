@@ -90,7 +90,7 @@ func needsRefresh(login oauth.Login) bool {
 
 // decryptLogin decrypts the login that an OAuth secret holds.
 func (p *Proxy) decryptLogin(sec store.Secret) (oauth.Login, error) {
-	value, err := sec.Decrypt(p.DBEK)
+	value, err := p.Store.Decrypt(sec)
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("decrypt login: %w", err)
 	}
@@ -142,7 +142,7 @@ func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, err
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("encode login: %w", err)
 	}
-	if _, err := p.Store.AddSecretOAuth(ctx, p.DBEK, name, sec.Hosts, value); err != nil {
+	if _, err := p.Store.AddSecretOAuth(ctx, name, sec.Hosts, value); err != nil {
 		return oauth.Login{}, fmt.Errorf("store login: %w", err)
 	}
 	slog.Info("Login refreshed", "login", name, "expires", login.ExpiresAt.Format(time.RFC3339))

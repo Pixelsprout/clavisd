@@ -15,11 +15,13 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
 
 	"github.com/reznik99/clavisd/internal/crypto"
+	"github.com/reznik99/clavisd/internal/vault"
 )
 
 const (
@@ -64,6 +66,8 @@ CREATE TABLE audit (
 )
 
 var (
+	errLocked = errors.New("database locked")
+
 	// ErrNotFound means that no secret has the given stub or name.
 	ErrNotFound = errors.New("not found")
 
@@ -99,7 +103,7 @@ type Slot struct {
 	CreatedAt   string  // UTC, set by SQLite
 }
 
-// Secret is one stored credential. Its value stays sealed until Decrypt.
+// Secret is one stored credential. Its value stays encrypted until Decrypt.
 type Secret struct {
 	Name      string   // unique name
 	Stub      string   // what a client holds in place of the value
@@ -120,9 +124,14 @@ type AuditEntry struct {
 
 // Store is an open database.
 type Store struct {
-	db      *sql.DB    // SQLite connection pool
-	auditMu sync.Mutex // one audit append at a time, so the chain cannot fork
+	db      *sql.DB                     // SQLite connection pool
+	vault   atomic.Pointer[vault.Vault] // nil until the keyslot unlock succeeds
+	auditMu sync.Mutex                  // one audit append at a time, so the chain cannot fork
 }
+
+func (s *Store) Vault() *vault.Vault { return s.vault.Load() }
+
+func (s *Store) SetVault(v *vault.Vault) { s.vault.Store(v) }
 
 // HostOf returns the host of a URL in the form that secrets are bound to: lower case, no default port.
 func HostOf(u *url.URL) string {
@@ -176,6 +185,7 @@ func Open(path string) (*Store, error) {
 }
 
 func (s *Store) Close() error {
+	s.SetVault(nil)
 	if err := s.db.Close(); err != nil {
 		return fmt.Errorf("close database: %w", err)
 	}
@@ -246,7 +256,7 @@ func (s *Store) DeleteSlot(ctx context.Context, id int64) error {
 }
 
 // AddSecret stores a new secret and returns its stub. It fails if the name is taken.
-func (s *Store) AddSecret(ctx context.Context, dbek []byte, kind Kind, name string, hosts []string, value []byte) (string, error) {
+func (s *Store) AddSecret(ctx context.Context, kind Kind, name string, hosts []string, value []byte) (string, error) {
 	if !namePattern.MatchString(name) {
 		return "", fmt.Errorf("secret name %q must match %s", name, namePattern)
 	}
@@ -259,9 +269,9 @@ func (s *Store) AddSecret(ctx context.Context, dbek []byte, kind Kind, name stri
 	}
 	// The random suffix stops one stub from being a substring of another.
 	sec := Secret{Name: name, Stub: fmt.Sprintf("clavis_stub_%s_%x", name, suffix), Hosts: hosts}
-	sealed, err := sec.seal(dbek, value)
+	sealed, err := s.Encrypt(sec, value)
 	if err != nil {
-		return "", fmt.Errorf("seal secret: %w", err)
+		return "", err
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO secrets (name, stub, hosts, sealed, kind) VALUES (?, ?, ?, ?, ?)`,
 		sec.Name, sec.Stub, strings.Join(sec.Hosts, ","), sealed, kind)
@@ -272,10 +282,10 @@ func (s *Store) AddSecret(ctx context.Context, dbek []byte, kind Kind, name stri
 }
 
 // AddSecretOAuth stores a login and returns its stub. A login with a known name replaces the value and the hosts.
-func (s *Store) AddSecretOAuth(ctx context.Context, dbek []byte, name string, hosts []string, value []byte) (string, error) {
+func (s *Store) AddSecretOAuth(ctx context.Context, name string, hosts []string, value []byte) (string, error) {
 	sec, err := s.GetSecretByName(ctx, name)
 	if errors.Is(err, ErrNotFound) {
-		stub, err := s.AddSecret(ctx, dbek, KindOAuth, name, hosts, value)
+		stub, err := s.AddSecret(ctx, KindOAuth, name, hosts, value)
 		if err != nil {
 			return "", fmt.Errorf("add secret: %w", err)
 		}
@@ -289,9 +299,9 @@ func (s *Store) AddSecretOAuth(ctx context.Context, dbek []byte, name string, ho
 	}
 	// The stub stays, so what a client holds keeps working after a refresh or a new login.
 	sec.Hosts = hosts
-	sealed, err := sec.seal(dbek, value)
+	sealed, err := s.Encrypt(sec, value)
 	if err != nil {
-		return "", fmt.Errorf("seal secret: %w", err)
+		return "", err
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE secrets SET hosts = ?, sealed = ? WHERE name = ?`, strings.Join(hosts, ","), sealed, name)
 	if err != nil {
@@ -373,20 +383,28 @@ func (s *Store) DeleteSecret(ctx context.Context, name string) error {
 	return nil
 }
 
-// seal encrypts value so that it opens only with this name, stub and host list.
-func (sec Secret) seal(dbek, value []byte) ([]byte, error) {
-	aad := []byte(sec.Name + "\n" + sec.Stub + "\n" + strings.Join(sec.Hosts, ","))
-	sealed, err := crypto.Seal(dbek, value, aad)
+// Encrypt encrypts the value and binds it to the secret's name, stub and hosts.
+func (s *Store) Encrypt(sec Secret, value []byte) ([]byte, error) {
+	v := s.Vault()
+	if v == nil {
+		return nil, errLocked
+	}
+	aad := crypto.SecretAAD(sec.Name, sec.Stub, sec.Hosts)
+	sealed, err := v.EncryptSecret(value, aad)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt secret %s: %w", sec.Name, err)
 	}
 	return sealed, nil
 }
 
-// Decrypt returns the value. It fails if the name, stub or host list changed since seal.
-func (sec Secret) Decrypt(dbek []byte) ([]byte, error) {
-	aad := []byte(sec.Name + "\n" + sec.Stub + "\n" + strings.Join(sec.Hosts, ","))
-	value, err := crypto.Open(dbek, sec.sealed, aad)
+// Decrypt returns the value. It fails if the name, stub or hosts changed after encryption.
+func (s *Store) Decrypt(sec Secret) ([]byte, error) {
+	v := s.Vault()
+	if v == nil {
+		return nil, errLocked
+	}
+	aad := crypto.SecretAAD(sec.Name, sec.Stub, sec.Hosts)
+	value, err := v.DecryptSecret(sec.sealed, aad)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt secret %s: %w", sec.Name, err)
 	}
@@ -394,7 +412,11 @@ func (sec Secret) Decrypt(dbek []byte) ([]byte, error) {
 }
 
 // AppendAudit adds an entry and chains it to the entry before it.
-func (s *Store) AppendAudit(ctx context.Context, key []byte, e AuditEntry) error {
+func (s *Store) AppendAudit(ctx context.Context, e AuditEntry) error {
+	v := s.Vault()
+	if v == nil {
+		return errLocked
+	}
 	entry, err := json.Marshal(e)
 	if err != nil {
 		return fmt.Errorf("encode audit entry: %w", err)
@@ -408,7 +430,7 @@ func (s *Store) AppendAudit(ctx context.Context, key []byte, e AuditEntry) error
 		return fmt.Errorf("read last audit entry: %w", err)
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO audit (entry, mac) VALUES (?, ?)`,
-		string(entry), crypto.ChainMAC(key, prev, entry))
+		string(entry), v.SignAuditLog(prev, entry))
 	if err != nil {
 		return fmt.Errorf("insert audit entry: %w", err)
 	}
@@ -440,7 +462,11 @@ func (s *Store) ListAudit(ctx context.Context, limit int) (entries []AuditEntry,
 }
 
 // VerifyAudit checks the chain. It returns the number of entries and the entries that fail.
-func (s *Store) VerifyAudit(ctx context.Context, key []byte) (count int, failed []AuditEntry, err error) {
+func (s *Store) VerifyAudit(ctx context.Context) (count int, failed []AuditEntry, err error) {
+	v := s.Vault()
+	if v == nil {
+		return 0, nil, errLocked
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT entry, mac FROM audit ORDER BY id`)
 	if err != nil {
 		return 0, nil, fmt.Errorf("query audit log: %w", err)
@@ -454,7 +480,7 @@ func (s *Store) VerifyAudit(ctx context.Context, key []byte) (count int, failed 
 			return 0, nil, fmt.Errorf("scan audit entry: %w", err)
 		}
 		count++
-		if !hmac.Equal(mac, crypto.ChainMAC(key, prev, raw)) {
+		if !hmac.Equal(mac, v.SignAuditLog(prev, raw)) {
 			var e AuditEntry
 			if err := json.Unmarshal(raw, &e); err != nil {
 				return 0, nil, fmt.Errorf("decode audit entry: %w", err)

@@ -25,9 +25,9 @@ import (
 
 	"github.com/creack/pty"
 
-	"github.com/reznik99/clavisd/internal/crypto"
 	"github.com/reznik99/clavisd/internal/oauth"
 	"github.com/reznik99/clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/vault"
 )
 
 func TestSecretLifecycle(t *testing.T) {
@@ -328,11 +328,7 @@ func testMCPLogin(t *testing.T, input string) {
 			t.Fatal("repeated login changed the stub")
 		}
 		originalStub = sec.Stub
-		_, dbek, err := app.unlock(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		sealedValue, err := sec.Decrypt(dbek)
+		sealedValue, err := st.Decrypt(sec)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -377,11 +373,7 @@ func testMCPLogin(t *testing.T, input string) {
 	if err := app.LoginMCP(ctx, "anthropic", "https://mcp.example/mcp", ""); err == nil {
 		t.Fatal("MCP login accepted an agent provider name")
 	}
-	_, dbek, err := app.unlock(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.AddSecret(t.Context(), dbek, store.KindStatic, "static", []string{"mcp.example"}, []byte("existing-static")); err != nil {
+	if _, err := st.AddSecret(t.Context(), store.KindStatic, "static", []string{"mcp.example"}, []byte("existing-static")); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.LoginMCP(ctx, "static", "https://mcp.example/mcp", ""); err == nil {
@@ -511,11 +503,7 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 				if err != nil || sec.Kind != store.KindOAuth || !strings.Contains(out.String(), sec.Stub) || strings.Contains(out.String(), "real-") {
 					t.Fatalf("login did not store credentials and print only stubs: %v", err)
 				}
-				_, dbek, err := app.unlock(t.Context())
-				if err != nil {
-					t.Fatal(err)
-				}
-				value, err := sec.Decrypt(dbek)
+				value, err := st.Decrypt(sec)
 				if err != nil || !bytes.Contains(value, []byte("real-access")) {
 					t.Fatalf("stored login = %s, %v", value, err)
 				}
@@ -710,20 +698,15 @@ func TestListAuditAndVerifyAudit(t *testing.T) {
 		}
 	})
 	app.Store = st
-	_, dbek, err := app.unlock(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	auditKey, err := crypto.SubKey(dbek, "audit")
-	if err != nil {
+	if err := app.unlock(ctx); err != nil {
 		t.Fatal(err)
 	}
 	entry := store.AuditEntry{Secret: "github", Method: "GET", URL: "https://api.github.com/user", Decision: "allow-once"}
-	if err := st.AppendAudit(ctx, auditKey, entry); err != nil {
+	if err := st.AppendAudit(ctx, entry); err != nil {
 		t.Fatal(err)
 	}
 	newest := store.AuditEntry{Secret: "github", Method: "GET", URL: "https://api.github.com/user", Decision: "deny"}
-	if err := st.AppendAudit(ctx, auditKey, newest); err != nil {
+	if err := st.AppendAudit(ctx, newest); err != nil {
 		t.Fatal(err)
 	}
 
@@ -736,7 +719,12 @@ func TestListAuditAndVerifyAudit(t *testing.T) {
 	}
 	out.Reset()
 	// A key that did not write the chain stands in for a changed entry.
-	if err := st.AppendAudit(ctx, []byte("another key"), store.AuditEntry{Secret: "forged"}); err != nil {
+	v, err := vault.Open(make([]byte, 32), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetVault(v)
+	if err := st.AppendAudit(ctx, store.AuditEntry{Secret: "forged"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.VerifyAudit(ctx); err == nil || !strings.Contains(out.String(), "forged") || strings.Contains(out.String(), "github") {
@@ -791,16 +779,16 @@ func TestFIDO2BackendNeedsNoPassphrase(t *testing.T) {
 		}
 	})
 	app.Store = st
-	_, dbek, err := app.unlock(ctx)
+	err = app.unlock(ctx)
 	slots, _ := st.Slots(ctx)
-	if err != nil || len(dbek) != crypto.KeySize || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || string(slots[0].Credential) != "cred-1" || !slots[0].PIN {
-		t.Fatalf("unlock: %+v, %d-byte DBEK, %v", slots, len(dbek), err)
+	if err != nil || len(slots) != 1 || slots[0].Backend != store.BackendFIDO2 || string(slots[0].Credential) != "cred-1" || !slots[0].PIN {
+		t.Fatalf("unlock: %+v, %v", slots, err)
 	}
 	if len(asked) != 1 || asked[0] != "PIN for test key" {
 		t.Fatalf("unlock asked %q", asked)
 	}
 	fakeFIDO2(t, "key-B")
-	if _, _, err := app.unlock(ctx); err == nil {
+	if err := app.unlock(ctx); err == nil {
 		t.Fatal("another key unlocked the database")
 	}
 }
@@ -851,7 +839,7 @@ func TestSlotsEnrollUnlockAndRevoke(t *testing.T) {
 		return []byte("1234"), nil
 	}
 	app.ReadLine = pinOnly
-	if _, _, err := app.unlock(ctx); err != nil {
+	if err := app.unlock(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.Enroll(ctx, "passphrase", false); err == nil || !strings.Contains(err.Error(), "exists already") {

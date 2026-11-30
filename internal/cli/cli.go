@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -34,11 +33,7 @@ import (
 	"github.com/reznik99/clavisd/internal/prompt"
 	"github.com/reznik99/clavisd/internal/proxy"
 	"github.com/reznik99/clavisd/internal/store"
-)
-
-var (
-	aadDBEK  = []byte("dbek")   // associated data that marks a sealed blob as the DBEK
-	aadCAKey = []byte("ca-key") // associated data that marks a sealed blob as the CA key
+	"github.com/reznik99/clavisd/internal/vault"
 )
 
 // App runs the clavisd commands. Tests replace the terminal with their own functions.
@@ -97,7 +92,11 @@ func (a App) Init(ctx context.Context, backend string) error {
 	if err != nil {
 		return fmt.Errorf("generate CA: %w", err)
 	}
-	sealedKey, err := crypto.Seal(dbek, caKey, aadCAKey)
+	v, err := vault.Open(dbek, nil, nil)
+	if err != nil {
+		return err
+	}
+	sealedKey, err := v.EncryptSecret(caKey, []byte(crypto.CAKeyAAD))
 	if err != nil {
 		return fmt.Errorf("seal CA key: %w", err)
 	}
@@ -208,8 +207,7 @@ func (a App) Import(ctx context.Context, name, hosts string) error {
 		}
 		bound = append(bound, store.HostOf(u))
 	}
-	_, dbek, err := a.unlock(ctx)
-	if err != nil {
+	if err := a.unlock(ctx); err != nil {
 		return fmt.Errorf("unlock database: %w", err)
 	}
 	value, err := a.ReadSecret()
@@ -217,7 +215,7 @@ func (a App) Import(ctx context.Context, name, hosts string) error {
 		return fmt.Errorf("read secret: %w", err)
 	}
 	// A piped secret ends in a newline, which is not valid in a header.
-	stub, err := a.Store.AddSecret(ctx, dbek, store.KindStatic, name, bound, bytes.TrimRight(value, "\r\n"))
+	stub, err := a.Store.AddSecret(ctx, store.KindStatic, name, bound, bytes.TrimRight(value, "\r\n"))
 	if err != nil {
 		return fmt.Errorf("add secret: %w", err)
 	}
@@ -264,8 +262,7 @@ func (a App) Login(ctx context.Context, name string) error {
 		return fmt.Errorf("unknown provider %q (valid: %s)", name, strings.Join(valid, ", "))
 	}
 	// Asked first, so a wrong passphrase does not waste a login.
-	_, dbek, err := a.unlock(ctx)
-	if err != nil {
+	if err := a.unlock(ctx); err != nil {
 		return fmt.Errorf("unlock database: %w", err)
 	}
 	random, err := crypto.RandomBytes(64)
@@ -292,7 +289,7 @@ func (a App) Login(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("encode login: %w", err)
 	}
-	stub, err := a.Store.AddSecretOAuth(ctx, dbek, name, provider.Hosts, value)
+	stub, err := a.Store.AddSecretOAuth(ctx, name, provider.Hosts, value)
 	if err != nil {
 		return fmt.Errorf("store login: %w", err)
 	}
@@ -329,8 +326,7 @@ func (a App) LoginMCP(ctx context.Context, name, address, scope string) error {
 	if err == nil && sec.Kind != store.KindOAuth {
 		return fmt.Errorf("name %q belongs to a static secret; choose another name for MCP login", name)
 	}
-	_, dbek, err := a.unlock(ctx)
-	if err != nil {
+	if err := a.unlock(ctx); err != nil {
 		return fmt.Errorf("unlock database: %w", err)
 	}
 	client := a.MCPClient
@@ -345,7 +341,7 @@ func (a App) LoginMCP(ctx context.Context, name, address, scope string) error {
 	if err != nil {
 		return fmt.Errorf("encode login: %w", err)
 	}
-	stub, err := a.Store.AddSecretOAuth(ctx, dbek, name, []string{store.HostOf(server)}, value)
+	stub, err := a.Store.AddSecretOAuth(ctx, name, []string{store.HostOf(server)}, value)
 	if err != nil {
 		return fmt.Errorf("store login: %w", err)
 	}
@@ -353,25 +349,6 @@ func (a App) LoginMCP(ctx context.Context, name, address, scope string) error {
 		return fmt.Errorf("print setup: %w", err)
 	}
 	return nil
-}
-
-// keys unlocks the database and derives what the proxy needs from it.
-func (a App) keys(ctx context.Context) (dbek, auditKey []byte, ca tls.Certificate, err error) {
-	meta, dbek, err := a.unlock(ctx)
-	if err != nil {
-		return nil, nil, tls.Certificate{}, fmt.Errorf("unlock database: %w", err)
-	}
-	caKey, err := crypto.Open(dbek, meta.CAKey, aadCAKey)
-	if err != nil {
-		return nil, nil, tls.Certificate{}, fmt.Errorf("decrypt CA key: %w", err)
-	}
-	if ca, err = tls.X509KeyPair(meta.CACert, caKey); err != nil {
-		return nil, nil, tls.Certificate{}, fmt.Errorf("load CA: %w", err)
-	}
-	if auditKey, err = crypto.SubKey(dbek, "audit"); err != nil {
-		return nil, nil, tls.Certificate{}, fmt.Errorf("derive audit key: %w", err)
-	}
-	return dbek, auditKey, ca, nil
 }
 
 // Delete removes a secret. Its stub stops working.
@@ -414,21 +391,19 @@ func (a App) CA(ctx context.Context) error {
 
 // Serve unlocks the database and runs the proxy until it fails.
 func (a App) Serve(ctx context.Context, listen string) error {
-	// Locked before the passphrase is typed, so neither it nor the DBEK can be swapped out.
+	// Locked before the passphrase is typed, so neither it nor the DBEK can be swapped to disk.
 	if err := harden.LockMemory(); err != nil {
-		// Debug: where swap is encrypted or in RAM, as on macOS and Fedora, nothing is lost.
 		slog.Debug("Memory not locked", "reason", err)
 	} else {
 		slog.Info("Memory locked")
 	}
-	// The database stays locked until the first connection, so nothing is asked at startup. The unlock is
-	// asked in dialogs: by then nobody is watching the terminal serve was started from, if it had one.
+	// The database stays locked until the first connection, so nothing is asked at startup. The unlock is asked in dialogs
 	a.ReadLine = func(_ context.Context, label string, _ bool) ([]byte, error) {
 		return prompt.Password(label)
 	}
 	a.Notify = prompt.Notice
 	a.Err = slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn).Writer()
-	p := &proxy.Proxy{Store: a.Store, Unlock: a.keys, Approve: prompt.Approve, Providers: a.Providers}
+	p := &proxy.Proxy{Store: a.Store, Unlock: a.unlock, Approve: prompt.Approve, Providers: a.Providers}
 	slog.Info("Clavis "+a.Version+" listening", "addr", listen)
 	server := &http.Server{Addr: listen, Handler: p.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	if err := server.ListenAndServe(); err != nil {
@@ -451,15 +426,10 @@ func (a App) ListAudit(ctx context.Context, limit int) error {
 
 // VerifyAudit checks the audit chain. It prints the entries that fail, and fails if there are any.
 func (a App) VerifyAudit(ctx context.Context) error {
-	_, dbek, err := a.unlock(ctx)
-	if err != nil {
+	if err := a.unlock(ctx); err != nil {
 		return fmt.Errorf("unlock database: %w", err)
 	}
-	auditKey, err := crypto.SubKey(dbek, "audit")
-	if err != nil {
-		return fmt.Errorf("derive audit key: %w", err)
-	}
-	count, failed, err := a.Store.VerifyAudit(ctx, auditKey)
+	count, failed, err := a.Store.VerifyAudit(ctx)
 	if err != nil {
 		return fmt.Errorf("verify audit log: %w", err)
 	}
@@ -567,7 +537,7 @@ func (a App) newSlot(ctx context.Context, backend string, generate bool, dbek []
 		return store.Slot{}, fmt.Errorf("unknown backend %q (valid: %s, %s)", backend, store.BackendPassphrase, store.BackendFIDO2)
 	}
 	defer clear(kek)
-	if slot.WrappedDBEK, err = crypto.Seal(kek, dbek, aadDBEK); err != nil {
+	if slot.WrappedDBEK, err = crypto.Seal(kek, dbek, []byte(crypto.DBEKAAD)); err != nil {
 		return store.Slot{}, fmt.Errorf("wrap DBEK: %w", err)
 	}
 	return slot, nil
@@ -624,17 +594,25 @@ func (a App) wrappingKey(ctx context.Context, slot store.Slot, pin []byte) ([]by
 	}
 }
 
-// unlock opens the database with any slot and returns the settings and the DBEK.
-func (a App) unlock(ctx context.Context) (store.Meta, []byte, error) {
+// unlock opens the vault using an enrolled keyslot.
+func (a App) unlock(ctx context.Context) error {
 	slots, err := a.Store.Slots(ctx)
 	if err != nil {
-		return store.Meta{}, nil, fmt.Errorf("load slots: %w", err)
+		return fmt.Errorf("load slots: %w", err)
 	}
-	return a.unlockWith(ctx, slots)
+	meta, dbek, err := a.unlockWith(ctx, slots)
+	if err != nil {
+		return err
+	}
+	v, err := vault.Open(dbek, meta.CACert, meta.CAKey)
+	if err != nil {
+		return err
+	}
+	a.Store.SetVault(v)
+	return nil
 }
 
-// unlockWith tries the FIDO2 slots first, which need no typing and are skipped when no key answers, then
-// the passphrase slot.
+// unlockWith tries the FIDO2 slots first (skipped when no key answers) then the passphrase slot.
 func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []byte, error) {
 	meta, err := a.Store.GetMeta(ctx)
 	if err != nil {
@@ -654,7 +632,7 @@ func (a App) unlockWith(ctx context.Context, slots []store.Slot) (store.Meta, []
 				failure = fmt.Errorf("slot %d (%s): %w", slot.ID, slot.Label, err)
 				continue
 			}
-			dbek, err := crypto.Open(kek, slot.WrappedDBEK, aadDBEK)
+			dbek, err := crypto.Open(kek, slot.WrappedDBEK, []byte(crypto.DBEKAAD))
 			clear(kek)
 			if err != nil {
 				failure = fmt.Errorf("slot %d (%s): wrong passphrase or key: %w", slot.ID, slot.Label, err)

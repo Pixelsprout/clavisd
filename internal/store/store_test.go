@@ -4,10 +4,12 @@ import (
 	"net/url"
 	"path/filepath"
 	"testing"
+
+	"github.com/reznik99/clavisd/internal/vault"
 )
 
 var (
-	// testKey stands in for the DBEK and the audit key.
+	// testKey stands in for the unwrapped DBEK.
 	testKey = make([]byte, 32)
 
 	// testMeta and testSlot have placeholder bytes: no test here decrypts them.
@@ -31,6 +33,11 @@ func newStore(t *testing.T) *Store {
 			t.Error(err)
 		}
 	})
+	v, err := vault.Open(testKey, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetVault(v)
 	return s
 }
 
@@ -64,15 +71,15 @@ func TestCreateRefusesAnExistingDatabase(t *testing.T) {
 
 func TestSecretDoesNotDecryptAfterItsHostsAreEdited(t *testing.T) {
 	s := newStore(t)
-	if _, err := s.AddSecret(t.Context(), testKey, KindStatic, "github", []string{"api.github.com"}, []byte("token")); err != nil {
+	if _, err := s.AddSecret(t.Context(), KindStatic, "github", []string{"api.github.com"}, []byte("token")); err != nil {
 		t.Fatal(err)
 	}
-	value, err := onlySecret(t, s).Decrypt(testKey)
+	value, err := s.Decrypt(onlySecret(t, s))
 	if err != nil || string(value) != "token" {
 		t.Fatalf("Decrypt = %q, %v", value, err)
 	}
 	exec(t, s, `UPDATE secrets SET hosts = 'evil.example'`)
-	if _, err := onlySecret(t, s).Decrypt(testKey); err == nil {
+	if _, err := s.Decrypt(onlySecret(t, s)); err == nil {
 		t.Fatal("Decrypt succeeded after the host list was edited")
 	}
 }
@@ -102,16 +109,16 @@ func TestAuditChainDetectsTampering(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := newStore(t)
 			for range 3 {
-				if err := s.AppendAudit(t.Context(), testKey, AuditEntry{Secret: "github", Decision: "deny"}); err != nil {
+				if err := s.AppendAudit(t.Context(), AuditEntry{Secret: "github", Decision: "deny"}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			count, failed, err := s.VerifyAudit(t.Context(), testKey)
+			count, failed, err := s.VerifyAudit(t.Context())
 			if err != nil || count != 3 || len(failed) != 0 {
 				t.Fatalf("VerifyAudit = %d, %v, %v", count, failed, err)
 			}
 			exec(t, s, tamper)
-			_, failed, err = s.VerifyAudit(t.Context(), testKey)
+			_, failed, err = s.VerifyAudit(t.Context())
 			if err != nil || len(failed) != 1 {
 				t.Fatalf("VerifyAudit found %v, %v; want the one tampered entry", failed, err)
 			}
@@ -122,16 +129,16 @@ func TestAuditChainDetectsTampering(t *testing.T) {
 func TestNewLoginKeepsTheStubAndTakesTheNewHosts(t *testing.T) {
 	s := newStore(t)
 	ctx := t.Context()
-	first, err := s.AddSecretOAuth(ctx, testKey, "acme", []string{"api.acme.test"}, []byte("old"))
+	first, err := s.AddSecretOAuth(ctx, "acme", []string{"api.acme.test"}, []byte("old"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := s.AddSecretOAuth(ctx, testKey, "acme", []string{"api2.acme.test"}, []byte("new"))
+	second, err := s.AddSecretOAuth(ctx, "acme", []string{"api2.acme.test"}, []byte("new"))
 	if err != nil || second != first {
 		t.Fatalf("second AddSecretOAuth = %q, %v; want the first stub %q", second, err, first)
 	}
 	sec := onlySecret(t, s)
-	value, err := sec.Decrypt(testKey)
+	value, err := s.Decrypt(sec)
 	if err != nil || string(value) != "new" || sec.Hosts[0] != "api2.acme.test" || sec.Kind != KindOAuth {
 		t.Fatalf("secret = %q for %v, kind %s, %v", value, sec.Hosts, sec.Kind, err)
 	}
@@ -140,13 +147,13 @@ func TestNewLoginKeepsTheStubAndTakesTheNewHosts(t *testing.T) {
 func TestLoginNeverReplacesAnImportedSecret(t *testing.T) {
 	s := newStore(t)
 	ctx := t.Context()
-	if _, err := s.AddSecret(ctx, testKey, KindStatic, "github", []string{"api.github.com"}, []byte("api-key")); err != nil {
+	if _, err := s.AddSecret(ctx, KindStatic, "github", []string{"api.github.com"}, []byte("api-key")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AddSecretOAuth(ctx, testKey, "github", []string{"api.github.com"}, []byte("token")); err == nil {
+	if _, err := s.AddSecretOAuth(ctx, "github", []string{"api.github.com"}, []byte("token")); err == nil {
 		t.Fatal("AddSecretOAuth replaced an imported secret")
 	}
-	value, err := onlySecret(t, s).Decrypt(testKey)
+	value, err := s.Decrypt(onlySecret(t, s))
 	if err != nil || string(value) != "api-key" {
 		t.Fatalf("imported secret = %q, %v", value, err)
 	}

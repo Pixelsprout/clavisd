@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/reznik99/clavisd/internal/crypto"
 	"github.com/reznik99/clavisd/internal/oauth"
 	"github.com/reznik99/clavisd/internal/prompt"
 	"github.com/reznik99/clavisd/internal/store"
@@ -43,23 +42,17 @@ const (
 
 // Proxy is the state of the daemon. Set the exported fields, then call Handler once.
 type Proxy struct {
-	Store        *store.Store                // secrets and the audit log
-	DBEK         []byte                      // decrypts secrets
-	AuditKey     []byte                      // authenticates audit entries
-	Transport    *http.Transport             // sends requests upstream; nil means direct connections with the system roots
-	Providers    map[string]oauth.Provider   // where to refresh each login, by secret name
-	CA           tls.Certificate             // signs the certificates that clients see
-	certificates map[string]*tls.Certificate // the certificate of each host clients connected to, signed by the CA
-	grants       sync.Map                    // secrets approved until restart, by name
-	buffered     atomic.Int64                // bytes of request bodies in memory, within maxBufferedTotal
-	dialogMu     sync.Mutex                  // one dialog at a time
-	refreshMu    sync.Mutex                  // one token refresh at a time
-	certsMu      sync.Mutex                  // guards certificates
-	unlockMu     sync.Mutex                  // one unlock at a time
-	// Unlock supplies DBEK, AuditKey and CA on the first connection; nil when they are set directly.
-	Unlock func(context.Context) (dbek, auditKey []byte, ca tls.Certificate, err error)
-	// Shows the approval dialog
-	Approve func(context.Context, prompt.Request) (prompt.Decision, error)
+	Store     *store.Store              // secrets and the audit log
+	Transport *http.Transport           // sends requests upstream; nil means direct connections with the system roots
+	Providers map[string]oauth.Provider // where to refresh each login, by secret name
+	grants    sync.Map                  // secrets approved until restart, by name
+	buffered  atomic.Int64              // bytes of request bodies in memory, within maxBufferedTotal
+	dialogMu  sync.Mutex                // one dialog at a time
+	refreshMu sync.Mutex                // one token refresh at a time
+	unlockMu  sync.Mutex                // one unlock at a time
+
+	Unlock  func(context.Context) error                                    // Unlock opens the store's vault on the first connection.
+	Approve func(context.Context, prompt.Request) (prompt.Decision, error) // Shows the approval dialog
 }
 
 // Handler returns the HTTP proxy that clients connect to.
@@ -209,7 +202,7 @@ func (p *Proxy) handleRequest(req *http.Request) (release func(), err error) {
 // getSecretValue returns what goes in place of a stub: the value of a static secret, or the access token of a login.
 func (p *Proxy) getSecretValue(ctx context.Context, sec store.Secret) (string, error) {
 	if sec.Kind != store.KindOAuth {
-		value, err := sec.Decrypt(p.DBEK)
+		value, err := p.Store.Decrypt(sec)
 		if err != nil {
 			return "", fmt.Errorf("read secret: %w", err)
 		}
@@ -241,18 +234,13 @@ func (p *Proxy) tlsConfig(host string) (*tls.Config, error) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	p.certsMu.Lock()
-	defer p.certsMu.Unlock()
-	cert := p.certificates[host]
-	if cert == nil || cert.Leaf.NotAfter.Before(time.Now().Add(time.Hour)) {
-		var err error
-		if cert, err = crypto.IssueCertificate(p.CA, host); err != nil {
-			return nil, fmt.Errorf("sign certificate for %s: %w", host, err)
-		}
-		if p.certificates == nil {
-			p.certificates = map[string]*tls.Certificate{}
-		}
-		p.certificates[host] = cert
+	v := p.Store.Vault()
+	if v == nil {
+		return nil, errors.New("database locked")
+	}
+	cert, err := v.SignCertficate(host)
+	if err != nil {
+		return nil, fmt.Errorf("sign certificate for %s: %w", host, err)
 	}
 	return &tls.Config{
 		Certificates: []tls.Certificate{*cert},
@@ -266,15 +254,10 @@ func (p *Proxy) tlsConfig(host string) (*tls.Config, error) {
 func (p *Proxy) unlocked(ctx context.Context) error {
 	p.unlockMu.Lock()
 	defer p.unlockMu.Unlock()
-	if p.DBEK != nil {
+	if p.Store.Vault() != nil {
 		return nil
 	}
-	dbek, auditKey, ca, err := p.Unlock(ctx)
-	if err != nil {
-		return err
-	}
-	p.DBEK, p.AuditKey, p.CA = dbek, auditKey, ca
-	return nil
+	return p.Unlock(context.WithoutCancel(ctx))
 }
 
 // bufferBody reads a body of known length into memory and makes it replayable, while the budget allows;

@@ -14,10 +14,13 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -26,7 +29,15 @@ import (
 const (
 	KeySize = 32          // bytes in every key
 	MACSize = sha256.Size // bytes in one audit MAC
+
+	DBEKAAD  = "dbek"   // associated data for the wrapped DBEK
+	CAKeyAAD = "ca-key" // associated data for the encrypted CA private key
 )
+
+// SecretAAD binds an encrypted secret to its name, stub, and ordered list of hosts.
+func SecretAAD(name, stub string, hosts []string) []byte {
+	return []byte(name + "\n" + stub + "\n" + strings.Join(hosts, ","))
+}
 
 // RandomBytes returns n bytes from the random source of the operating system.
 func RandomBytes(n int) ([]byte, error) {
@@ -119,10 +130,32 @@ func GenerateCA() (certPEM, keyPEM []byte, err error) {
 		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), nil
 }
 
-// IssueCertificate returns a certificate for host issued by the CA, so a client that trusts the CA accepts
-// it for host. A year is well inside the 825 days Apple allows a server certificate.
-func IssueCertificate(ca tls.Certificate, host string) (*tls.Certificate, error) {
-	issuer, err := x509.ParseCertificate(ca.Certificate[0])
+// CA signs and caches the host certificates presented to proxy clients.
+type CA struct {
+	keyPair tls.Certificate
+	mu      sync.Mutex
+	hosts   map[string]*tls.Certificate
+}
+
+func ParseCA(certPEM, keyPEM []byte) (*CA, error) {
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("load CA: %w", err)
+	}
+	return &CA{keyPair: pair, hosts: make(map[string]*tls.Certificate)}, nil
+}
+
+// IssueCertificate returns a cached host certificate or signs a new one when it nears expiry.
+func IssueCertificate(ca *CA, host string) (*tls.Certificate, error) {
+	if ca == nil {
+		return nil, errors.New("no signing CA loaded")
+	}
+	ca.mu.Lock()
+	defer ca.mu.Unlock()
+	if cert := ca.hosts[host]; cert != nil && !cert.Leaf.NotAfter.Before(time.Now().Add(time.Hour)) {
+		return cert, nil
+	}
+	issuer, err := x509.ParseCertificate(ca.keyPair.Certificate[0])
 	if err != nil {
 		return nil, fmt.Errorf("parse CA certificate: %w", err)
 	}
@@ -146,7 +179,7 @@ func IssueCertificate(ca tls.Certificate, host string) (*tls.Certificate, error)
 	if ip := net.ParseIP(host); ip != nil {
 		template.DNSNames, template.IPAddresses = nil, []net.IP{ip}
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, issuer, &key.PublicKey, ca.PrivateKey)
+	der, err := x509.CreateCertificate(rand.Reader, template, issuer, &key.PublicKey, ca.keyPair.PrivateKey)
 	if err != nil {
 		return nil, fmt.Errorf("sign certificate: %w", err)
 	}
@@ -154,5 +187,7 @@ func IssueCertificate(ca tls.Certificate, host string) (*tls.Certificate, error)
 	if err != nil {
 		return nil, fmt.Errorf("parse certificate: %w", err)
 	}
-	return &tls.Certificate{Certificate: [][]byte{der, ca.Certificate[0]}, PrivateKey: key, Leaf: leaf}, nil
+	cert := &tls.Certificate{Certificate: [][]byte{der, ca.keyPair.Certificate[0]}, PrivateKey: key, Leaf: leaf}
+	ca.hosts[host] = cert
+	return cert, nil
 }

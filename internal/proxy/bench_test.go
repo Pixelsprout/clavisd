@@ -16,6 +16,7 @@ import (
 	"github.com/reznik99/clavisd/internal/crypto"
 	"github.com/reznik99/clavisd/internal/prompt"
 	"github.com/reznik99/clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/vault"
 )
 
 // Run every benchmark with: go test ./internal/proxy -run '^$' -bench . -benchmem
@@ -162,15 +163,19 @@ func BenchmarkHandle(b *testing.B) {
 						b.Error(err)
 					}
 				})
-				key := make([]byte, crypto.KeySize)
+				v, err := vault.Open(make([]byte, crypto.KeySize), nil, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				st.SetVault(v)
 				var stub string
 				for i := range secrets {
-					if stub, err = st.AddSecret(ctx, key, store.KindStatic, fmt.Sprintf("secret-%d", i), []string{"api.example.com"}, []byte("token")); err != nil {
+					if stub, err = st.AddSecret(ctx, store.KindStatic, fmt.Sprintf("secret-%d", i), []string{"api.example.com"}, []byte("token")); err != nil {
 						b.Fatal(err)
 					}
 				}
 				p := &Proxy{
-					Store: st, DBEK: key, AuditKey: key,
+					Store:   st,
 					Approve: func(context.Context, prompt.Request) (prompt.Decision, error) { return prompt.AllowSession, nil },
 				}
 				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://api.example.com/v1/responses", http.NoBody)

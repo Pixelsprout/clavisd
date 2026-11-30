@@ -46,7 +46,7 @@ func TestExpiredLoginIsRefreshedOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.stub, err = f.proxy.Store.AddSecretOAuth(ctx, f.proxy.DBEK, "acme", acme.Hosts, expired); err != nil {
+	if f.stub, err = f.proxy.Store.AddSecretOAuth(ctx, "acme", acme.Hosts, expired); err != nil {
 		t.Fatal(err)
 	}
 
@@ -107,11 +107,12 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 	}
 	encoded, _ := json.Marshal(login)
 	var err error
-	f.stub, err = f.proxy.Store.AddSecretOAuth(t.Context(), f.proxy.DBEK, "mcp", []string{f.bound.Listener.Addr().String()}, encoded)
+	f.stub, err = f.proxy.Store.AddSecretOAuth(t.Context(), "mcp", []string{f.bound.Listener.Addr().String()}, encoded)
 	if err != nil {
 		t.Fatal(err)
 	}
 	originalStub := f.stub
+	v := f.proxy.Store.Vault()
 	if err := f.proxy.Store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +126,8 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 		}
 	})
 	// No provider registry and no retained refresh state survive the restart.
-	f.proxy = &Proxy{Store: reopened, DBEK: f.proxy.DBEK, AuditKey: f.proxy.AuditKey, CA: f.proxy.CA, Approve: f.proxy.Approve, Transport: f.proxy.Transport}
+	reopened.SetVault(v)
+	f.proxy = &Proxy{Store: reopened, Approve: f.proxy.Approve, Transport: f.proxy.Transport}
 	f.serve(t)
 	for range 2 {
 		if status := f.get(t, f.bound.URL+"/mcp", false); status != http.StatusOK {
@@ -142,7 +144,7 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 		// Expire the saved token to prove the second refresh uses the rotated token and saved metadata.
 		stored.ExpiresAt = time.Now().Add(-time.Minute)
 		encoded, _ := json.Marshal(stored)
-		if _, err := reopened.AddSecretOAuth(t.Context(), f.proxy.DBEK, "mcp", sec.Hosts, encoded); err != nil {
+		if _, err := reopened.AddSecretOAuth(t.Context(), "mcp", sec.Hosts, encoded); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -195,7 +197,7 @@ func TestOAuthExpiryAndIsolation(t *testing.T) {
 				}
 				encoded, _ := json.Marshal(login)
 				var err error
-				f.stub, err = f.proxy.Store.AddSecretOAuth(t.Context(), f.proxy.DBEK, name, []string{f.bound.Listener.Addr().String()}, encoded)
+				f.stub, err = f.proxy.Store.AddSecretOAuth(t.Context(), name, []string{f.bound.Listener.Addr().String()}, encoded)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -280,7 +282,7 @@ func TestTokenRefreshIsIntercepted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stub, err := f.proxy.Store.AddSecretOAuth(ctx, f.proxy.DBEK, "acme", acme.Hosts, login)
+	stub, err := f.proxy.Store.AddSecretOAuth(ctx, "acme", acme.Hosts, login)
 	if err != nil {
 		t.Fatal(err)
 	}

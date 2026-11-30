@@ -21,6 +21,7 @@ import (
 	"github.com/reznik99/clavisd/internal/crypto"
 	"github.com/reznik99/clavisd/internal/prompt"
 	"github.com/reznik99/clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/vault"
 )
 
 // realToken is the value of the secret in every fixture.
@@ -78,12 +79,13 @@ func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ca, err := tls.X509KeyPair(certPEM, keyPEM)
+	key := make([]byte, crypto.KeySize)
+	sealed, err := crypto.Seal(key, keyPEM, []byte(crypto.CAKeyAAD))
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.dbPath = filepath.Join(t.TempDir(), "clavis.db")
-	if err := store.Create(ctx, f.dbPath, store.Meta{CACert: certPEM, CAKey: keyPEM}, store.Slot{
+	if err := store.Create(ctx, f.dbPath, store.Meta{CACert: certPEM, CAKey: sealed}, store.Slot{
 		Backend: store.BackendPassphrase, Label: "passphrase", Salt: []byte("salt"), WrappedDBEK: []byte("dbek"),
 	}); err != nil {
 		t.Fatal(err)
@@ -92,14 +94,18 @@ func newFixture(t testing.TB, answer prompt.Decision) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := make([]byte, crypto.KeySize)
+	v, err := vault.Open(key, certPEM, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetVault(v)
 	boundHost := f.bound.Listener.Addr().String()
-	if f.stub, err = st.AddSecret(ctx, key, store.KindStatic, "github", []string{boundHost}, []byte(realToken)); err != nil {
+	if f.stub, err = st.AddSecret(ctx, store.KindStatic, "github", []string{boundHost}, []byte(realToken)); err != nil {
 		t.Fatal(err)
 	}
 
 	f.proxy = &Proxy{
-		Store: st, DBEK: key, AuditKey: key, CA: ca,
+		Store: st,
 		Approve: func(context.Context, prompt.Request) (prompt.Decision, error) {
 			f.asked++
 			return answer, nil
@@ -163,7 +169,7 @@ func TestAllowOnceSendsTheRealSecretAndAudits(t *testing.T) {
 	if got := f.bound.received(); len(got) != 1 || got[0] != "Bearer "+realToken {
 		t.Fatalf("upstream received %q", got)
 	}
-	count, failed, err := f.proxy.Store.VerifyAudit(t.Context(), f.proxy.AuditKey)
+	count, failed, err := f.proxy.Store.VerifyAudit(t.Context())
 	if err != nil || count != 1 || len(failed) != 0 {
 		t.Fatalf("VerifyAudit = %d, %v, %v", count, failed, err)
 	}
@@ -212,7 +218,7 @@ func TestOpenDialogDoesNotBlockGrantedSecret(t *testing.T) {
 	f.get(t, f.bound.URL, false) // grants the first secret until restart
 
 	host := f.bound.Listener.Addr().String()
-	stub, err := f.proxy.Store.AddSecret(t.Context(), f.proxy.DBEK, store.KindStatic, "other", []string{host}, []byte("other-token"))
+	stub, err := f.proxy.Store.AddSecret(t.Context(), store.KindStatic, "other", []string{host}, []byte("other-token"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +256,7 @@ func TestOpenDialogDoesNotBlockGrantedSecret(t *testing.T) {
 func TestFilledSecretIsNeverShownOrStored(t *testing.T) {
 	f := newFixture(t, prompt.AllowOnce)
 	host := f.bound.Listener.Addr().String()
-	other, err := f.proxy.Store.AddSecret(t.Context(), f.proxy.DBEK, store.KindStatic, "other", []string{host}, []byte("other-token"))
+	other, err := f.proxy.Store.AddSecret(t.Context(), store.KindStatic, "other", []string{host}, []byte("other-token"))
 	if err != nil {
 		t.Fatal(err)
 	}
