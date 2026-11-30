@@ -203,7 +203,7 @@ func (p *Proxy) handleRequest(req *http.Request) (release func(), err error) {
 // getSecretValue returns what goes in place of a stub: the value of a static secret, or the access token of a login.
 func (p *Proxy) getSecretValue(ctx context.Context, sec store.Secret) (string, error) {
 	if sec.Kind != store.KindOAuth {
-		value, err := p.Store.Decrypt(sec)
+		value, err := sec.Decrypt(p.Store.Vault())
 		if err != nil {
 			return "", fmt.Errorf("read secret: %w", err)
 		}

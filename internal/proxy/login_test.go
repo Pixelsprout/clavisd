@@ -74,7 +74,7 @@ func TestExpiredLoginIsRefreshedOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	login, err := f.proxy.decryptLogin(sec)
+	login, err := decryptLogin(sec, f.proxy.Store.Vault())
 	if err != nil || login.RefreshToken != "refresh-1" || time.Until(login.ExpiresAt) < 50*time.Minute {
 		t.Fatalf("stored login has refresh token %q and expiry %v, %v", login.RefreshToken, login.ExpiresAt, err)
 	}
@@ -95,6 +95,7 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 		if r.PostForm.Get("grant_type") != "refresh_token" || r.PostForm.Get("refresh_token") != wantRefresh || r.PostForm.Get("client_id") != "registered-client" {
 			t.Errorf("refresh form = %v", r.PostForm)
 		}
+		f.proxy.Store.SetVault(nil) // auto-lock while the provider is rotating the token
 		w.Header().Set("Content-Type", "application/json")
 		if _, err := io.WriteString(w, `{"access_token":"new-mcp-access","refresh_token":"refresh-2","expires_in":3600}`); err != nil {
 			t.Error(err)
@@ -133,11 +134,15 @@ func TestMCPRefreshAfterRestart(t *testing.T) {
 		if status := f.get(t, f.bound.URL+"/mcp", false); status != http.StatusOK {
 			t.Fatalf("status = %d", status)
 		}
+		if reopened.Vault() != nil {
+			t.Fatal("refresh reopened the vault")
+		}
+		reopened.SetVault(v)
 		sec, err := reopened.GetSecretByName(t.Context(), "mcp")
 		if err != nil || sec.Stub != originalStub {
 			t.Fatalf("secret = %+v, %v", sec, err)
 		}
-		stored, err := f.proxy.decryptLogin(sec)
+		stored, err := decryptLogin(sec, reopened.Vault())
 		if err != nil || stored.MCP == nil || stored.MCP.Endpoint.TokenURL != provider.URL || stored.RefreshToken != "refresh-2" {
 			t.Fatalf("stored login = %+v, %v", stored, err)
 		}

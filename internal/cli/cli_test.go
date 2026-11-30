@@ -328,7 +328,7 @@ func testMCPLogin(t *testing.T, input string) {
 			t.Fatal("repeated login changed the stub")
 		}
 		originalStub = sec.Stub
-		sealedValue, err := st.Decrypt(sec)
+		sealedValue, err := sec.Decrypt(st.Vault())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -503,7 +503,7 @@ func TestAgentLoginCallbackAndPaste(t *testing.T) {
 				if err != nil || sec.Kind != store.KindOAuth || !strings.Contains(out.String(), sec.Stub) || strings.Contains(out.String(), "real-") {
 					t.Fatalf("login did not store credentials and print only stubs: %v", err)
 				}
-				value, err := st.Decrypt(sec)
+				value, err := sec.Decrypt(st.Vault())
 				if err != nil || !bytes.Contains(value, []byte("real-access")) {
 					t.Fatalf("stored login = %s, %v", value, err)
 				}

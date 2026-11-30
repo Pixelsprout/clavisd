@@ -13,6 +13,7 @@ import (
 
 	"github.com/reznik99/clavisd/internal/oauth"
 	"github.com/reznik99/clavisd/internal/store"
+	"github.com/reznik99/clavisd/internal/vault"
 )
 
 const (
@@ -65,7 +66,7 @@ func (p *Proxy) interceptTokenRefresh(req *http.Request) ([]byte, error) {
 
 // getValidLogin returns the login of an OAuth secret, refreshed first if its access token is about to expire.
 func (p *Proxy) getValidLogin(ctx context.Context, sec store.Secret) (oauth.Login, error) {
-	login, err := p.decryptLogin(sec)
+	login, err := decryptLogin(sec, p.Store.Vault())
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("read login: %w", err)
 	}
@@ -89,8 +90,8 @@ func needsRefresh(login oauth.Login) bool {
 }
 
 // decryptLogin decrypts the login that an OAuth secret holds.
-func (p *Proxy) decryptLogin(sec store.Secret) (oauth.Login, error) {
-	value, err := p.Store.Decrypt(sec)
+func decryptLogin(sec store.Secret, v *vault.Vault) (oauth.Login, error) {
+	value, err := sec.Decrypt(v)
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("decrypt login: %w", err)
 	}
@@ -110,7 +111,9 @@ func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, err
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("load login: %w", err)
 	}
-	login, err := p.decryptLogin(sec)
+	// Keep the vault that opened the login so a lock during refresh cannot discard the rotated token.
+	v := p.Store.Vault()
+	login, err := decryptLogin(sec, v)
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("read login: %w", err)
 	}
@@ -142,7 +145,7 @@ func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, err
 	if err != nil {
 		return oauth.Login{}, fmt.Errorf("encode login: %w", err)
 	}
-	if _, err := p.Store.AddSecretOAuth(ctx, name, sec.Hosts, value); err != nil {
+	if _, err := p.Store.UpdateOAuth(ctx, sec, value, v); err != nil {
 		return oauth.Login{}, fmt.Errorf("store login: %w", err)
 	}
 	slog.Info("Login refreshed", "login", name, "expires", login.ExpiresAt.Format(time.RFC3339))

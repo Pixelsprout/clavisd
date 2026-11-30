@@ -175,7 +175,8 @@ whether `serve` runs as a service or from a terminal.
 
 With `clavisd serve --lock-after 5m`, each successful unlock starts a five-minute countdown.
 When it expires, Clavis locks the database and shows a desktop notification. The next HTTPS CONNECT prompts to unlock.
-Requests on an already-open tunnel can receive a locked error until then. The default is `0` (off).
+Requests on an already-open tunnel can receive a locked error until then. “Allow for this session”
+grants survive an auto-lock and expire when the daemon restarts. The default for `--lock-after` is `0` (off).
 
 - Linux: copy [contrib/clavisd.service](contrib/clavisd.service) to `~/.config/systemd/user/`, then
   `systemctl --user enable --now clavisd`.
@@ -191,8 +192,7 @@ curl -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user
 ```
 
 The host asks before the real token goes out:
-<!-- screenshot of the prompt: docs/prompt.png -->
-![The approval dialog: Use secret "github"? Host api.github.com, GET /user. Deny, Allow once, Allow until restart.](res/linux-prompt.png)
+![Linux approval dialog asking whether to use the github-token secret for GET /user on api.github.com.](res/linux-prompt.png)
 Every answer, and every grant reused later, lands in the audit log:
 
 ```

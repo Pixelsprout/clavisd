@@ -74,12 +74,12 @@ func TestSecretDoesNotDecryptAfterItsHostsAreEdited(t *testing.T) {
 	if _, err := s.AddSecret(t.Context(), KindStatic, "github", []string{"api.github.com"}, []byte("token")); err != nil {
 		t.Fatal(err)
 	}
-	value, err := s.Decrypt(onlySecret(t, s))
+	value, err := onlySecret(t, s).Decrypt(s.Vault())
 	if err != nil || string(value) != "token" {
 		t.Fatalf("Decrypt = %q, %v", value, err)
 	}
 	exec(t, s, `UPDATE secrets SET hosts = 'evil.example'`)
-	if _, err := s.Decrypt(onlySecret(t, s)); err == nil {
+	if _, err := onlySecret(t, s).Decrypt(s.Vault()); err == nil {
 		t.Fatal("Decrypt succeeded after the host list was edited")
 	}
 }
@@ -138,7 +138,7 @@ func TestNewLoginKeepsTheStubAndTakesTheNewHosts(t *testing.T) {
 		t.Fatalf("second AddSecretOAuth = %q, %v; want the first stub %q", second, err, first)
 	}
 	sec := onlySecret(t, s)
-	value, err := s.Decrypt(sec)
+	value, err := sec.Decrypt(s.Vault())
 	if err != nil || string(value) != "new" || sec.Hosts[0] != "api2.acme.test" || sec.Kind != KindOAuth {
 		t.Fatalf("secret = %q for %v, kind %s, %v", value, sec.Hosts, sec.Kind, err)
 	}
@@ -153,7 +153,7 @@ func TestLoginNeverReplacesAnImportedSecret(t *testing.T) {
 	if _, err := s.AddSecretOAuth(ctx, "github", []string{"api.github.com"}, []byte("token")); err == nil {
 		t.Fatal("AddSecretOAuth replaced an imported secret")
 	}
-	value, err := s.Decrypt(onlySecret(t, s))
+	value, err := onlySecret(t, s).Decrypt(s.Vault())
 	if err != nil || string(value) != "api-key" {
 		t.Fatalf("imported secret = %q, %v", value, err)
 	}

@@ -269,7 +269,7 @@ func (s *Store) AddSecret(ctx context.Context, kind Kind, name string, hosts []s
 	}
 	// The random suffix stops one stub from being a substring of another.
 	sec := Secret{Name: name, Stub: fmt.Sprintf("clavis_stub_%s_%x", name, suffix), Hosts: hosts}
-	sealed, err := s.Encrypt(sec, value)
+	sealed, err := sec.Encrypt(s.Vault(), value)
 	if err != nil {
 		return "", err
 	}
@@ -299,15 +299,22 @@ func (s *Store) AddSecretOAuth(ctx context.Context, name string, hosts []string,
 	}
 	// The stub stays, so what a client holds keeps working after a refresh or a new login.
 	sec.Hosts = hosts
-	sealed, err := s.Encrypt(sec, value)
+	return s.UpdateOAuth(ctx, sec, value, s.Vault())
+}
+
+// UpdateOAuth replaces an existing login using the vault held when the operation began.
+func (s *Store) UpdateOAuth(ctx context.Context, sec Secret, value []byte, v *vault.Vault) (string, error) {
+	sealed, err := sec.Encrypt(v, value)
 	if err != nil {
 		return "", err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE secrets SET hosts = ?, sealed = ? WHERE name = ?`, strings.Join(hosts, ","), sealed, name)
+	var stub string
+	err = s.db.QueryRowContext(ctx, `UPDATE secrets SET hosts = ?, sealed = ? WHERE stub = ? AND kind = ? AND sealed = ? RETURNING stub`,
+		strings.Join(sec.Hosts, ","), sealed, sec.Stub, KindOAuth, sec.sealed).Scan(&stub)
 	if err != nil {
 		return "", fmt.Errorf("update secret: %w", err)
 	}
-	return sec.Stub, nil
+	return stub, nil
 }
 
 // ListSecrets returns every secret, sorted by name.
@@ -383,9 +390,8 @@ func (s *Store) DeleteSecret(ctx context.Context, name string) error {
 	return nil
 }
 
-// Encrypt encrypts the value and binds it to the secret's name, stub and hosts.
-func (s *Store) Encrypt(sec Secret, value []byte) ([]byte, error) {
-	v := s.Vault()
+// Encrypt binds the ciphertext to the secret's name, stub and hosts.
+func (sec Secret) Encrypt(v *vault.Vault, value []byte) ([]byte, error) {
 	if v == nil {
 		return nil, errLocked
 	}
@@ -398,8 +404,7 @@ func (s *Store) Encrypt(sec Secret, value []byte) ([]byte, error) {
 }
 
 // Decrypt returns the value. It fails if the name, stub or hosts changed after encryption.
-func (s *Store) Decrypt(sec Secret) ([]byte, error) {
-	v := s.Vault()
+func (sec Secret) Decrypt(v *vault.Vault) ([]byte, error) {
 	if v == nil {
 		return nil, errLocked
 	}
