@@ -48,7 +48,7 @@ func command(app cli.App) *ucli.Command {
 				Flags: []ucli.Flag{
 					&ucli.StringFlag{
 						Name:  "name",
-						Usage: "Agent provider (anthropic or openai) or MCP connection name; prompts if omitted",
+						Usage: "Agent provider (anthropic or openai), MCP connection name, or GitHub login name (default github); prompts if omitted",
 					},
 					&ucli.StringFlag{
 						Name:  "url",
@@ -58,14 +58,24 @@ func command(app cli.App) *ucli.Command {
 						Name:  "scope",
 						Usage: "MCP OAuth scopes, separated by spaces; defaults to server metadata; requires --url",
 					},
+					&ucli.StringFlag{
+						Name:  "github-client-id",
+						Usage: "GitHub App client ID; logs in with the device flow",
+					},
 				},
 				Before: func(ctx context.Context, cmd *ucli.Command) (context.Context, error) {
+					if cmd.String("github-client-id") != "" && (cmd.String("url") != "" || cmd.String("scope") != "") {
+						return ctx, errors.New("--github-client-id cannot be used with --url or --scope")
+					}
 					if cmd.String("scope") != "" && cmd.String("url") == "" {
 						return ctx, errors.New("--scope requires --url")
 					}
 					return ctx, nil
 				},
 				Action: execute(&app, func(ctx context.Context, cmd *ucli.Command) error {
+					if clientID := cmd.String("github-client-id"); clientID != "" {
+						return app.LoginGitHub(ctx, cmd.String("name"), clientID)
+					}
 					if address := cmd.String("url"); address != "" {
 						return app.LoginMCP(ctx, cmd.String("name"), address, cmd.String("scope"))
 					}

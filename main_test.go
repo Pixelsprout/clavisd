@@ -51,6 +51,7 @@ func TestInvalidArgumentsFailBeforeOpeningDatabase(t *testing.T) {
 	t.Setenv("CLAVIS_DB", filepath.Join(t.TempDir(), "missing.db"))
 	for _, args := range []string{
 		"serve --id 5", "slot revoke --id invalid", "secret list extra", "login --scope read", "unknown",
+		"login --github-client-id x --url https://a.test", "login --github-client-id x --scope read",
 	} {
 		t.Run(args, func(t *testing.T) {
 			if err := run(strings.Fields(args)); err == nil || strings.Contains(err.Error(), "open database") {
@@ -165,5 +166,12 @@ func TestCommandsReadFromTerminal(t *testing.T) {
 				t.Fatalf("missing command output, prompt on stdout, or echoed hidden input:\n%s\n%s", output.String(), result.String())
 			}
 		})
+	}
+}
+
+func TestGitHubClientIDFlagReachesTheDatabase(t *testing.T) {
+	t.Setenv("CLAVIS_DB", filepath.Join(t.TempDir(), "missing.db"))
+	if err := run([]string{"login", "--github-client-id", "Iv23-test"}); err == nil || !strings.Contains(err.Error(), "open database") {
+		t.Fatalf("run = %v; want the flag accepted and the database opened", err)
 	}
 }

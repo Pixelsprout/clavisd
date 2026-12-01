@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -993,4 +994,107 @@ func visitCallback(t *testing.T, method, address, host string) (int, string) {
 		t.Fatal("callback responses must not be cached or leak their URL as a referrer")
 	}
 	return resp.StatusCode, string(page)
+}
+
+// newGitHubLoginApp returns an App with an open database and a fake GitHub that answers each poll with the
+// next of tokenAnswers, repeating the last one.
+func newGitHubLoginApp(t *testing.T, tokenAnswers ...string) (App, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	polls := 0
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answer := `{"device_code":"dev-1","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","interval":5,"expires_in":900}`
+		if r.URL.Path == "/token" {
+			answer = tokenAnswers[min(polls, len(tokenAnswers)-1)]
+			polls++
+		}
+		if _, err := io.WriteString(w, answer); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(github.Close)
+	var out, diagnostics bytes.Buffer
+	app := App{
+		Err:       &diagnostics,
+		Out:       &out,
+		DBPath:    filepath.Join(t.TempDir(), "clavis.db"),
+		Providers: map[string]oauth.Provider{"anthropic": {}},
+		ReadLine:  func(context.Context, string, bool) ([]byte, error) { return []byte("correct horse"), nil },
+		GitHubApp: func(clientID string) oauth.GitHubApp {
+			return oauth.GitHubApp{ClientID: clientID, DeviceCodeURL: github.URL + "/device", TokenURL: github.URL + "/token"}
+		},
+		Sleep: func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
+	}
+	if err := app.Init(t.Context(), "passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(app.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	app.Store = st
+	return app, &out, &diagnostics
+}
+
+func TestGitHubLoginStoresTheLoginAndPrintsOnlyTheStub(t *testing.T) {
+	app, out, diagnostics := newGitHubLoginApp(t, `{"error":"authorization_pending"}`,
+		`{"access_token":"ghu_real","refresh_token":"ghr_real","expires_in":28800}`)
+	if err := app.LoginGitHub(t.Context(), "", "Iv23-test"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "export GH_TOKEN=clavis_stub_github_") || strings.Contains(out.String(), "ghu_") || strings.Contains(out.String(), "ghr_") {
+		t.Fatalf("printed %q", out.String())
+	}
+	if !strings.Contains(diagnostics.String(), "ABCD-1234") || !strings.Contains(diagnostics.String(), "https://github.com/login/device") {
+		t.Fatalf("diagnostics = %q", diagnostics.String())
+	}
+	if strings.Contains(diagnostics.String(), "Expire user authorization tokens") {
+		t.Fatalf("warned about an expiring login: %q", diagnostics.String())
+	}
+	secrets, err := app.Store.ListSecrets(t.Context())
+	if err != nil || len(secrets) != 1 || secrets[0].Name != "github" || secrets[0].Kind != store.KindOAuth || !slices.Equal(secrets[0].Hosts, oauth.GitHubHosts) {
+		t.Fatalf("stored %+v, %v", secrets, err)
+	}
+}
+
+func TestGitHubLoginWarnsWithoutExpiringTokens(t *testing.T) {
+	app, _, diagnostics := newGitHubLoginApp(t, `{"access_token":"ghu_real"}`)
+	if err := app.LoginGitHub(t.Context(), "github", "Iv23-test"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(diagnostics.String(), "Expire user authorization tokens") {
+		t.Fatalf("diagnostics = %q", diagnostics.String())
+	}
+}
+
+func TestGitHubLoginStoresNothingWhenCancelled(t *testing.T) {
+	app, _, _ := newGitHubLoginApp(t, `{"error":"authorization_pending"}`)
+	app.Sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	if err := app.LoginGitHub(t.Context(), "github", "Iv23-test"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if secrets, err := app.Store.ListSecrets(t.Context()); err != nil || len(secrets) != 0 {
+		t.Fatalf("stored %+v, %v", secrets, err)
+	}
+}
+
+func TestGitHubLoginRejectsTakenNames(t *testing.T) {
+	app, _, _ := newGitHubLoginApp(t, `{"access_token":"ghu_real"}`)
+	app.ReadSecret = func() ([]byte, error) { return []byte("token\n"), nil }
+	if err := app.Import(t.Context(), "gh", "api.github.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.LoginGitHub(t.Context(), "gh", "Iv23-test"); err == nil || !strings.Contains(err.Error(), "static secret") {
+		t.Fatalf("static name: err = %v", err)
+	}
+	if err := app.LoginGitHub(t.Context(), "anthropic", "Iv23-test"); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("provider name: err = %v", err)
+	}
+	if err := app.LoginGitHub(t.Context(), "Bad Name", "Iv23-test"); err == nil {
+		t.Fatal("accepted an invalid name")
+	}
 }

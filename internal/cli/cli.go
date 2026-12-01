@@ -50,6 +50,8 @@ type App struct {
 	Err         io.Writer                                                              // where progress and diagnostics go
 	Interactive bool                                                                   // a terminal is attached: missing flags are asked for
 	Notify      func(text string) func()                                               // shows guidance until the returned function is called; nil uses Err
+	GitHubApp   func(clientID string) oauth.GitHubApp                                  // nil uses oauth.NewGitHubApp
+	Sleep       func(ctx context.Context, d time.Duration) error                       // waits between device-flow polls; nil waits on a timer
 }
 
 // Default wires the App to the terminal. CLAVIS_DB overrides the database path.
@@ -349,6 +351,75 @@ func (a App) LoginMCP(ctx context.Context, name, address, scope string) error {
 		return fmt.Errorf("print setup: %w", err)
 	}
 	return nil
+}
+
+// LoginGitHub logs in to a GitHub App as the user with the device flow, stores the login and prints how to give
+// its stub to gh and git.
+func (a App) LoginGitHub(ctx context.Context, name, clientID string) error {
+	if name == "" {
+		name = "github"
+	}
+	if !regexp.MustCompile(`^[a-z0-9-]+$`).MatchString(name) {
+		return errors.New("GitHub login name must contain only lowercase letters, digits, or hyphens")
+	}
+	if _, reserved := a.Providers[name]; reserved {
+		return fmt.Errorf("name %q is reserved for agent login", name)
+	}
+	sec, err := a.Store.GetSecretByName(ctx, name)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("look up GitHub login name %q: %w", name, err)
+	}
+	if err == nil && sec.Kind != store.KindOAuth {
+		return fmt.Errorf("name %q belongs to a static secret; choose another name for GitHub login", name)
+	}
+	if err := a.unlock(ctx); err != nil {
+		return fmt.Errorf("unlock database: %w", err)
+	}
+	app := oauth.NewGitHubApp(clientID)
+	if a.GitHubApp != nil {
+		app = a.GitHubApp(clientID)
+	}
+	sleep := a.Sleep
+	if sleep == nil {
+		sleep = sleepOrDone
+	}
+	client := &http.Client{Timeout: 30 * time.Second}
+	code, err := app.RequestDeviceCode(ctx, client)
+	if err != nil {
+		return fmt.Errorf("log in: %w", err)
+	}
+	a.say("Open %s and enter the code %s", code.VerificationURI, code.UserCode)
+	login, err := app.PollToken(ctx, client, code, sleep)
+	if err != nil {
+		return fmt.Errorf("log in: %w", err)
+	}
+	value, err := json.Marshal(login)
+	if err != nil {
+		return fmt.Errorf("encode login: %w", err)
+	}
+	stub, err := a.Store.AddSecretOAuth(ctx, name, oauth.GitHubHosts, value)
+	if err != nil {
+		return fmt.Errorf("store login: %w", err)
+	}
+	if _, err := fmt.Fprintf(a.Out, "Logged in. Run this in the sandbox:\n\n%s\n", oauth.GitHubSetup(stub)); err != nil {
+		return fmt.Errorf("print setup: %w", err)
+	}
+	if login.RefreshToken == "" {
+		a.say(`Warning: the app does not expire user tokens. Turn on "Expire user authorization tokens" in the GitHub App settings, then log in again.`)
+	}
+	return nil
+}
+
+// sleepOrDone waits for d, or returns early with the error of ctx.
+func sleepOrDone(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Delete removes a secret. Its stub stops working.

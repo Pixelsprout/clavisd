@@ -141,6 +141,38 @@ If authorization is revoked or an unrefreshable token expires, run login again.
 Repeated OAuth login preserves the stub.
 If the name already belongs to an imported static secret, choose another name, such as `linear-mcp`.
 
+### GitHub App login
+
+Log in to a GitHub App as yourself, with the device flow. The sandbox acts as you, through the app, and holds
+only a stub. The device flow needs no client secret, so Clavis keeps only the app's public client ID.
+
+Create the GitHub App first:
+
+1. Turn on "Enable Device Flow".
+2. Turn on "Expire user authorization tokens". Without it, GitHub issues a token that never expires.
+3. Give the app only the permissions the sandbox needs. For a sandbox that must not push, use Contents read,
+   Pull requests read and Metadata read.
+4. Install the app on the repositories that the sandbox may read.
+
+Run login on the host:
+
+```sh
+clavisd login --name github --github-client-id Iv23...
+```
+
+Open the printed page and enter the code. Then run the printed setup inside the sandbox:
+
+```sh
+export GH_TOKEN=clavis_stub_github_…
+git config --global credential.https://github.com.helper '!gh auth git-credential'
+```
+
+The stub is bound to `github.com`, `api.github.com` and `uploads.github.com`. GitHub user tokens last eight
+hours. The proxy renews them with the refresh token, which GitHub replaces on each renewal.
+
+With read-only permissions, a push from the sandbox fails. To publish the sandbox's work, write a bundle in the
+sandbox (`git bundle create`), fetch it on the host, review it, and push from the host with your own credentials.
+
 ### Browser callbacks
 
 Agent and MCP logins use the same browser flow.
@@ -207,7 +239,8 @@ TIME (UTC)           SECRET  DECISION       METHOD  URL
 
 ```
 init            create the database                 [--backend passphrase|fido2]
-login           log in to an agent or remote MCP    [--name NAME] [--url URL] [--scope SCOPES]
+login           log in to an agent, remote MCP or   [--name NAME] [--url URL] [--scope SCOPES]
+                GitHub App                          [--github-client-id ID]
 serve           run the proxy                       [--listen ADDR] [--lock-after DURATION]
 secret import   store a secret, print its stub      [--name NAME] [--hosts HOST[,HOST...]]
 secret list     show secret metadata
