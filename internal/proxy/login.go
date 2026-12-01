@@ -125,7 +125,7 @@ func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, err
 		return oauth.Login{}, errors.New("login expired; run login again")
 	}
 	provider, ok := p.Providers[name]
-	if login.MCP == nil && !ok {
+	if login.MCP == nil && login.GitHub == nil && !ok {
 		return oauth.Login{}, errors.New("no provider has this name")
 	}
 
@@ -133,9 +133,12 @@ func (p *Proxy) refreshLogin(ctx context.Context, name string) (oauth.Login, err
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	client := &http.Client{Transport: p.Transport}
-	if login.MCP != nil {
+	switch {
+	case login.MCP != nil:
 		login, err = login.RefreshMCP(ctx, client)
-	} else {
+	case login.GitHub != nil:
+		login, err = login.GitHub.Refresh(ctx, client, login)
+	default:
 		login, err = provider.Refresh(ctx, client, login)
 	}
 	if err != nil {

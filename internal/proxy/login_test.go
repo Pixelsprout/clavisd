@@ -329,3 +329,135 @@ func TestTokenRefreshIsIntercepted(t *testing.T) {
 		t.Fatalf("API received %q", got)
 	}
 }
+
+// gitHubTokenServer answers each refresh with the next of answers and checks the refresh token it receives.
+func gitHubTokenServer(t *testing.T, refreshes *atomic.Int64, wantRefresh []string, answers []string) *httptest.Server {
+	t.Helper()
+	provider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := int(refreshes.Add(1)) - 1
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+		}
+		if n >= len(answers) {
+			t.Errorf("unexpected refresh %d", n+1)
+			return
+		}
+		if r.PostForm.Get("grant_type") != "refresh_token" || r.PostForm.Get("refresh_token") != wantRefresh[n] ||
+			r.PostForm.Get("client_id") != "Iv23-test" || r.PostForm.Has("client_secret") {
+			t.Errorf("refresh form = %v", r.PostForm)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := io.WriteString(w, answers[n]); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(provider.Close)
+	return provider
+}
+
+// addGitHubLogin stores a GitHub App login bound to the fixture's upstream and points the fixture's stub at it.
+// The fixture already holds a static secret named github, so the login has its own name.
+func addGitHubLogin(t *testing.T, f *fixture, tokenURL string, expiresAt time.Time) {
+	t.Helper()
+	login := oauth.Login{
+		AccessToken: "ghu-1", RefreshToken: "ghr-1", ExpiresAt: expiresAt,
+		GitHub: &oauth.GitHubApp{ClientID: "Iv23-test", TokenURL: tokenURL},
+	}
+	encoded, err := json.Marshal(login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.stub, err = f.proxy.Store.AddSecretOAuth(t.Context(), "gh-app", []string{f.bound.Listener.Addr().String()}, encoded); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGitHubRefreshAfterRestart(t *testing.T) {
+	f := newFixture(t, prompt.AllowSession)
+	var refreshes atomic.Int64
+	provider := gitHubTokenServer(t, &refreshes, []string{"ghr-1", "ghr-2"}, []string{
+		`{"access_token":"ghu-2","refresh_token":"ghr-2","expires_in":28800}`,
+		`{"access_token":"ghu-3","refresh_token":"ghr-3","expires_in":28800}`,
+	})
+	addGitHubLogin(t, f, provider.URL, time.Now().Add(-time.Minute))
+	originalStub := f.stub
+
+	v := f.proxy.Store.Vault()
+	if err := f.proxy.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(f.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	reopened.SetVault(v)
+	// No provider registry survives the restart: the sealed login carries the app.
+	f.proxy = &Proxy{Store: reopened, Approve: f.proxy.Approve, Transport: f.proxy.Transport}
+	f.serve(t)
+
+	for round := range 2 {
+		if status := f.get(t, f.bound.URL, false); status != http.StatusOK {
+			t.Fatalf("round %d status = %d", round, status)
+		}
+		sec, err := reopened.GetSecretByName(t.Context(), "gh-app")
+		if err != nil || sec.Stub != originalStub {
+			t.Fatalf("secret = %+v, %v", sec, err)
+		}
+		stored, err := decryptLogin(sec, reopened.Vault())
+		if err != nil || stored.GitHub == nil || stored.GitHub.ClientID != "Iv23-test" {
+			t.Fatalf("stored login = %+v, %v", stored, err)
+		}
+		stored.ExpiresAt = time.Now().Add(-time.Minute)
+		encoded, err := json.Marshal(stored)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reopened.AddSecretOAuth(t.Context(), "gh-app", sec.Hosts, encoded); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := f.bound.received(); refreshes.Load() != 2 || !slices.Equal(got, []string{"Bearer ghu-2", "Bearer ghu-3"}) {
+		t.Fatalf("refreshes = %d, upstream received %q", refreshes.Load(), got)
+	}
+}
+
+func TestGitHubRefreshOnceForParallelRequests(t *testing.T) {
+	f := newFixture(t, prompt.AllowSession)
+	var refreshes atomic.Int64
+	provider := gitHubTokenServer(t, &refreshes, []string{"ghr-1"}, []string{
+		`{"access_token":"ghu-2","refresh_token":"ghr-2","expires_in":28800}`,
+	})
+	addGitHubLogin(t, f, provider.URL, time.Now().Add(time.Minute))
+
+	var clients sync.WaitGroup
+	for range 5 {
+		clients.Go(func() {
+			if status := f.get(t, f.bound.URL, false); status != http.StatusOK {
+				t.Errorf("status = %d", status)
+			}
+		})
+	}
+	clients.Wait()
+
+	received := f.bound.received()
+	if refreshes.Load() != 1 || len(received) != 5 || slices.ContainsFunc(received, func(bearer string) bool { return bearer != "Bearer ghu-2" }) {
+		t.Fatalf("refreshes = %d, upstream received %q", refreshes.Load(), received)
+	}
+}
+
+func TestGitHubStubInBasicCredentials(t *testing.T) {
+	f := newFixture(t, prompt.AllowSession)
+	addGitHubLogin(t, f, "https://github.invalid/token", time.Now().Add(time.Hour))
+	if status := f.get(t, f.bound.URL, true); status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	// git sends x-access-token:<stub>; the upstream records the password it received.
+	if got := f.bound.received(); len(got) != 1 || got[0] != "ghu-1" {
+		t.Fatalf("upstream received %q", got)
+	}
+}
