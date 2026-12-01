@@ -461,3 +461,45 @@ func TestGitHubStubInBasicCredentials(t *testing.T) {
 		t.Fatalf("upstream received %q", got)
 	}
 }
+
+func TestGitHubStubOutsideAuthorizationIsLeftUnfilled(t *testing.T) {
+	f := newFixture(t, prompt.AllowSession)
+	// github.com echoes a logged-out request's URL in its login redirect, and other headers can be echoed
+	// too, so a GitHub token goes only in the Authorization header.
+	var mu sync.Mutex
+	var seen []string
+	echo := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		seen = append(seen, r.URL.RawQuery, r.Header.Get("X-Echo"), r.Header.Get("Authorization"))
+	}))
+	t.Cleanup(echo.Close)
+	login, err := json.Marshal(oauth.Login{
+		AccessToken: "ghu-1", RefreshToken: "ghr-1", ExpiresAt: time.Now().Add(time.Hour),
+		GitHub: &oauth.GitHubApp{ClientID: "Iv23-test", TokenURL: "https://github.invalid/token"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.stub, err = f.proxy.Store.AddSecretOAuth(t.Context(), "gh-app", []string{echo.Listener.Addr().String()}, login); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, echo.URL+"/settings?a="+f.stub, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Echo", f.stub)
+	req.Header.Set("Authorization", "token "+f.stub)
+	resp, err := f.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"a=" + f.stub, f.stub, "token ghu-1"}; !slices.Equal(seen, want) {
+		t.Fatalf("upstream saw %q, want %q", seen, want)
+	}
+}

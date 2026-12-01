@@ -191,29 +191,31 @@ func (p *Proxy) handleRequest(req *http.Request) (release func(), err error) {
 
 	// Nothing is decrypted or filled before every approval, so no dialog or audit entry can show a secret.
 	for _, sec := range secrets {
-		value, err := p.getSecretValue(req.Context(), sec)
+		value, authorizationOnly, err := p.getSecretValue(req.Context(), sec)
 		if err != nil {
 			return release, fmt.Errorf("fill stub: %w", err)
 		}
-		fillStub(req, sec, value)
+		fillStub(req, sec, value, authorizationOnly)
 	}
 	return release, nil
 }
 
 // getSecretValue returns what goes in place of a stub: the value of a static secret, or the access token of a login.
-func (p *Proxy) getSecretValue(ctx context.Context, sec store.Secret) (string, error) {
+// authorizationOnly reports that the value may go only in the Authorization header.
+func (p *Proxy) getSecretValue(ctx context.Context, sec store.Secret) (value string, authorizationOnly bool, err error) {
 	if sec.Kind != store.KindOAuth {
 		value, err := sec.Decrypt(p.Store.Vault())
 		if err != nil {
-			return "", fmt.Errorf("read secret: %w", err)
+			return "", false, fmt.Errorf("read secret: %w", err)
 		}
-		return string(value), nil
+		return string(value), false, nil
 	}
 	login, err := p.getValidLogin(ctx, sec)
 	if err != nil {
-		return "", fmt.Errorf("read login %s: %w", sec.Name, err)
+		return "", false, fmt.Errorf("read login %s: %w", sec.Name, err)
 	}
-	return login.AccessToken, nil
+	// github.com echoes the URL of a logged-out request in its login redirect, which would hand the token back.
+	return login.AccessToken, login.GitHub != nil, nil
 }
 
 // blocked logs why a request is blocked and answers the client with the status alone.
