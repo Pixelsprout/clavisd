@@ -42,6 +42,7 @@ type Login struct {
 	IDToken      string         `json:"id_token,omitempty"` // who logged in; only some providers send it
 	ExpiresAt    time.Time      `json:"expires_at"`         // when the access token stops working
 	MCP          *oauth2.Config `json:"mcp,omitempty"`      // SDK refresh settings, sealed with the tokens
+	GitHub       *GitHubApp     `json:"github,omitempty"`   // device-flow settings, sealed with the tokens
 }
 
 // StubTokens returns the login with the stub in place of every real token. A JWT keeps its claims, so a client can read them.
